@@ -1,0 +1,75 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseFeed, stripHtml, decodeEntities, hashText, itemGuid } from '../tgcloud/lib/rss.js';
+
+const RSS_SAMPLE = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Test</title>
+<item>
+  <title><![CDATA[تیتر &amp; خبر]]></title>
+  <link>https://example.com/news/1</link>
+  <guid>guid-1</guid>
+  <pubDate>Mon, 21 Dec 2026 10:00:00 GMT</pubDate>
+  <description><![CDATA[<p>متن <b>خبر</b> با &quot;نقل‌قول&quot;</p>]]></description>
+</item>
+<item>
+  <title>Second item</title>
+  <link>https://example.com/news/2</link>
+  <description>Plain description</description>
+</item>
+</channel></rss>`;
+
+const ATOM_SAMPLE = `<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<entry>
+  <title>Atom title</title>
+  <link rel="alternate" href="https://example.com/atom/1"/>
+  <id>tag:example.com,2026:1</id>
+  <updated>2026-12-21T10:00:00Z</updated>
+  <summary>Atom summary</summary>
+</entry>
+</feed>`;
+
+test('parses RSS 2.0 items with CDATA and entities', () => {
+  const items = parseFeed(RSS_SAMPLE);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].title, 'تیتر & خبر');
+  assert.equal(items[0].link, 'https://example.com/news/1');
+  assert.equal(items[0].guid, 'guid-1');
+  assert.equal(items[0].published, 'Mon, 21 Dec 2026 10:00:00 GMT');
+  assert.ok(!items[0].content.includes('<b>'));
+  assert.ok(items[0].content.includes('"نقل‌قول"'));
+  assert.equal(items[1].title, 'Second item');
+});
+
+test('parses Atom entries with href links', () => {
+  const items = parseFeed(ATOM_SAMPLE);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].title, 'Atom title');
+  assert.equal(items[0].link, 'https://example.com/atom/1');
+  assert.equal(items[0].guid, 'tag:example.com,2026:1');
+  assert.equal(items[0].content, 'Atom summary');
+});
+
+test('returns empty array for empty or invalid input', () => {
+  assert.deepEqual(parseFeed(''), []);
+  assert.deepEqual(parseFeed(null), []);
+  assert.deepEqual(parseFeed('<html>no feed</html>'), []);
+});
+
+test('stripHtml and decodeEntities clean markup', () => {
+  assert.equal(stripHtml('<p>Hello <b>world</b> &amp; &lt;all&gt;</p>'), 'Hello world & <all>');
+  assert.equal(decodeEntities('&#1607;&#1608;'), 'هو');
+  assert.equal(decodeEntities('&lt;tag&gt; &amp; &quot;x&quot;'), '<tag> & "x"');
+});
+
+test('hashText is deterministic and input-sensitive', () => {
+  assert.equal(hashText('abc'), hashText('abc'));
+  assert.notEqual(hashText('abc'), hashText('abd'));
+  assert.match(hashText('abc'), /^[0-9a-f]{8}$/);
+});
+
+test('itemGuid prefers guid, then link, then source hash', () => {
+  assert.equal(itemGuid({ guid: 'g1', link: 'l1', title: 't' }, 'src'), 'g1');
+  assert.equal(itemGuid({ link: 'l1', title: 't' }, 'src'), 'l1');
+  assert.equal(itemGuid({ title: 't' }, 'src'), `src:${hashText('t')}`);
+});
