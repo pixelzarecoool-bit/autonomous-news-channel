@@ -1,12 +1,12 @@
 import { fetch, tasks } from 'sdk';
 import db, { eq, asc } from 'sdk/db';
 import { items } from '../schema.js';
-import { getSetting, setSetting } from '../lib/settings.js';
+import { getSources, getSetting, setSetting } from '../lib/settings.js';
 import { parseFeed, itemGuid } from '../lib/rss.js';
 import { DEFAULTS } from '../lib/config.js';
 
 export default async function (input, ctx) {
-  const sources = await getSetting('sources', []);
+  const sources = await getSources();
   const active = (Array.isArray(sources) ? sources : []).filter((s) => s.type === 'rss' && s.active !== false);
   const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, queued: 0, errors: [] };
 
@@ -26,7 +26,7 @@ export default async function (input, ctx) {
             url: item.link || null,
             content: item.content || '',
             status: 'new',
-            raw: { sourceName: source.name, published: item.published || null },
+            raw: { sourceName: source.name, published: item.published || null, imageUrl: item.image || null },
           })
           .onConflictDoNothing({ target: items.guid })
           .returning({ id: items.id })

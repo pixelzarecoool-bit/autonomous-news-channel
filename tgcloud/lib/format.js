@@ -6,7 +6,11 @@ Rules:
 - Preserve all facts: names, numbers, dates, places. Never invent facts.
 - Do not add commentary or opinions.
 - Do not include any source link in your answer; the bot adds it separately.
-- Return only the post text, no explanations.`;
+- First decide IMPORTANCE: "high" only for major news with broad audience interest (war, politics, economy, big international events, major Iran news). "low" for routine, local, minor or already-widely-covered items.
+- Return ONLY in this exact format, nothing else:
+IMPORTANCE: high|low
+POST:
+<the post text>`;
 
 export function buildPrompt(item) {
   const source = item.sourceName ? `Source: ${item.sourceName}\n` : '';

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPrompt, buildPostText, postKeyboard, approvalKeyboard } from '../tgcloud/lib/format.js';
-import { maskKey, PROVIDERS } from '../tgcloud/lib/config.js';
+import { buildPrompt, buildPostText, postKeyboard, approvalKeyboard, SYSTEM_PROMPT } from '../tgcloud/lib/format.js';
+import { maskKey, PROVIDERS, DEFAULT_SOURCES } from '../tgcloud/lib/config.js';
 
 test('buildPrompt embeds title, content and source', () => {
   const prompt = buildPrompt({ title: 'Headline', content: 'Body text', url: 'https://x.test/1', sourceName: 'Src' });
@@ -45,5 +45,20 @@ test('all documented providers have defaults', () => {
   for (const key of ['groq', 'gemini', 'openrouter', 'custom']) {
     assert.ok(PROVIDERS[key].name);
     assert.ok(PROVIDERS[key].defaultModel);
+  }
+});
+
+test('system prompt enforces the importance output format', () => {
+  assert.ok(SYSTEM_PROMPT.includes('IMPORTANCE: high|low'));
+  assert.ok(SYSTEM_PROMPT.includes('POST:'));
+});
+
+test('default sources are well-formed rss feeds', () => {
+  assert.ok(DEFAULT_SOURCES.length >= 5);
+  for (const source of DEFAULT_SOURCES) {
+    assert.equal(source.type, 'rss');
+    assert.match(source.url, /^https?:\/\//);
+    assert.ok(source.id && source.name);
+    assert.equal(source.active, true);
   }
 });

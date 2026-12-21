@@ -17,6 +17,9 @@ RSS sources ──(cron */30 min, UTC)──> scan task ──> dedupe (guid) �
 
 - **Hosting**: Telegram Serverless (official, free) — code in `tgcloud/`, database and cron managed by Telegram.
 - **AI keys**: stored in the bot's database via `/addkey`, never in code. Providers are tried in order (fallback).
+- **Default sources** (all verified live): BBC Persian, ISNA, Hamshahri, Tabnak, Zoomit (Persian) + Al Jazeera, BBC World, Middle East Eye (English). Remove any with `/deletesource <id>` or add your own — your list replaces the defaults once you modify it.
+- **Importance scoring**: the AI labels every story `high` or `low`. With `/autopublish on`, high-importance RSS stories publish **automatically**; low-importance ones — and **all forwarded posts**, always — wait in your review queue.
+- **Images**: photos from forwarded messages and the first image in RSS content are published with the post (falls back to text only if the image cannot be loaded).
 - **Telegram sources without RSS**: forward any post to the bot — it becomes a draft for review. Forwarding a post from *your own channel* auto-configures the destination channel.
 
 ## Setup (5 minutes)
@@ -52,7 +55,7 @@ npx tgcloud migrate   # create the database tables
 | `/addkey groq <api_key>` | Add an AI key (also `gemini`, `openrouter`, `custom`) |
 | `/addkey custom <api_key> [model] [base_url]` | Any OpenAI-compatible API |
 | `/addsource <rss_url> [name]` | Add an RSS feed to monitor |
-| `/autopublish on` | Publish directly (off = review queue via `/queue`) |
+| `/autopublish on` | Publish high-importance stories directly; everything else waits for your review |
 | `/scan` | Run a scan immediately |
 | `/status` | Sources, keys, channel, last scan, counters |
 

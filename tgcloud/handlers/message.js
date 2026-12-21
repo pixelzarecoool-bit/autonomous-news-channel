@@ -1,7 +1,7 @@
 import { api, tasks } from 'sdk';
 import db, { eq, desc } from 'sdk/db';
 import { items } from '../schema.js';
-import { getSetting, setSetting } from '../lib/settings.js';
+import { getSetting, setSetting, getSources } from '../lib/settings.js';
 import { getAdminIds, isAdmin } from '../lib/admin.js';
 import { PROVIDERS, maskKey } from '../lib/config.js';
 import { hashText } from '../lib/rss.js';
@@ -54,7 +54,7 @@ async function handleSetup(message) {
   }
   if (existing.includes(tgId)) {
     const channelId = await getSetting('channel_id', null);
-    const sources = await getSetting('sources', []);
+    const sources = await getSources();
     const providers = await getSetting('llm_providers', []);
     await reply(message, `مدیر تأیید شد.\nکانال: ${channelId ?? 'تنظیم نشده'}\nمنابع: ${sources.length} | کلیدهای AI: ${providers.length}`);
     return;
@@ -79,7 +79,7 @@ async function handleAddSource(message, args) {
     return;
   }
   const name = args.slice(1).join(' ') || new URL(url).hostname;
-  const sources = await getSetting('sources', []);
+  const sources = await getSources();
   if (sources.some((s) => s.url === url)) {
     await reply(message, 'این منبع قبلاً اضافه شده است.');
     return;
@@ -90,7 +90,7 @@ async function handleAddSource(message, args) {
 }
 
 async function handleSourceList(message) {
-  const sources = await getSetting('sources', []);
+  const sources = await getSources();
   if (sources.length === 0) {
     await reply(message, 'هنوز منبعی اضافه نشده. با /addsource <rss_url> شروع کنید.');
     return;
@@ -101,7 +101,7 @@ async function handleSourceList(message) {
 
 async function handleDeleteSource(message, args) {
   const id = args[0];
-  const sources = await getSetting('sources', []);
+  const sources = await getSources();
   const next = sources.filter((s) => s.id !== id);
   if (next.length === sources.length) {
     await reply(message, 'منبعی با این id پیدا نشد. /sourcelist را ببینید.');
@@ -184,7 +184,7 @@ async function handleQueue(message) {
 async function handleStatus(message) {
   const [channelId, sources, providers, autoPublish, lastScan, admins] = await Promise.all([
     getSetting('channel_id', null),
-    getSetting('sources', []),
+    getSources(),
     getSetting('llm_providers', []),
     getSetting('auto_publish', false),
     getSetting('last_scan', null),
@@ -222,8 +222,9 @@ async function handleChannelForward(message, origin) {
 
 async function handleNewsForward(message, origin) {
   const text = message.text || message.caption || '';
+  const hasPhoto = Array.isArray(message.photo) && message.photo.length > 0;
   if (!text.trim()) {
-    await reply(message, 'لطفاً پست‌های متنی را فوروارد کنید.');
+    await reply(message, hasPhoto ? 'لطفاً برای عکس، کپشن یا متن خبر را هم فوروارد کنید.' : 'لطفاً پست‌های متنی را فوروارد کنید.');
     return;
   }
   const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? 'unknown'}:${origin.message_id ?? message.message_id}`;
@@ -237,7 +238,10 @@ async function handleNewsForward(message, origin) {
       url: null,
       content: text.slice(0, 3000),
       status: 'new',
-      raw: { sourceName: origin.chat?.title || origin.sender_chat?.title || 'Forwarded message' },
+      raw: {
+        sourceName: origin.chat?.title || origin.sender_chat?.title || 'Forwarded message',
+        photoFileId: hasPhoto ? message.photo[message.photo.length - 1].file_id : null,
+      },
     })
     .onConflictDoNothing({ target: items.guid })
     .returning({ id: items.id })

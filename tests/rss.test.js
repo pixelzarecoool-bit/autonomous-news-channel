@@ -73,3 +73,10 @@ test('itemGuid prefers guid, then link, then source hash', () => {
   assert.equal(itemGuid({ link: 'l1', title: 't' }, 'src'), 'l1');
   assert.equal(itemGuid({ title: 't' }, 'src'), `src:${hashText('t')}`);
 });
+
+test('extracts the first image url from item content', () => {
+  const xml = `<rss version="2.0"><channel><item><title>With image</title><link>https://e.test/1</link><description><![CDATA[<p>text</p><img src="https://e.test/pic.jpg" alt="x">]]></description></item></channel></rss>`;
+  const items = parseFeed(xml);
+  assert.equal(items[0].image, 'https://e.test/pic.jpg');
+  assert.ok(!items[0].content.includes('<img'));
+});
