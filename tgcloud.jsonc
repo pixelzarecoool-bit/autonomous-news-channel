@@ -1,0 +1,6 @@
+{
+  "$schema": "./node_modules/@tgcloud/cli/schema/tgcloud.json",
+  "schedules": {
+    "scan-feeds": { "task": "scan", "cron": "*/30 * * * *" }
+  }
+}
