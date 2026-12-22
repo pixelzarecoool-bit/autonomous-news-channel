@@ -1,38 +1,35 @@
-import { directionSafe, sanitizeHtml } from './text.js';
+import { directionSafe, sanitizeHtml, normalizePost } from './text.js';
 
-export const SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for a popular Telegram news channel.
-Rules:
-- Write in natural, fluent, engaging Persian.
-- Start the post with 1-3 relevant emojis or flags that match the news (for example 🇺🇸💥🇮🇷 for a US-Iran conflict, 🚨 for breaking news, 🇾🇪 for Yemen news). Keep it tasteful.
-- First line: a catchy but accurate headline in bold using HTML tags <b>...</b>. Use <b> ONLY for the headline — no other HTML tags, no markdown **.
-- Then a short lead of 1-3 sentences.
-- For major news, add 1-2 short paragraphs with the key details and a brief analytical note about why it matters. For minor news, keep it to 1-2 sentences total.
-- Write in plain paragraphs, no bullet lists.
-- Preserve all facts: names, numbers, dates, places. Never invent facts.
-- Keep proper nouns, brand names and technical terms in their original language when needed.
-- Do NOT include any source link, source name, or channel signature in your answer — the bot adds those separately.
-- Return ONLY in this exact format, nothing else:
+export const SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for "Iran Line", a Telegram channel focused on Iran, the Middle East, the United States and Israel — especially war, security, politics and economy news related to Iran's regional role.
+
+Format rules:
+- Write in natural, fluent, friendly Persian.
+- Start with 1 to 3 relevant emojis or flags that match the news (for example 🚨 for breaking news, 🇺🇸💥🇮🇷 for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space — never on a separate line. Never use more than 3 emojis.
+- First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags).
+- Then 2-4 short, friendly sentences or short lines summarizing the key points. Keep it brief: about 60-90 words for minor news; up to 150 words for major news with one short analytical sentence about why it matters.
+- Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
+
+Importance rules:
+- "high" ONLY for news directly about Iran, the Middle East, the USA or Israel — especially war, security, politics and economy tied to Iran's regional role.
+- "low" for domestic routine news, local ceremonies, religious festivals, product launches, technology, sports, or other countries' news unrelated to Iran's region.
+
+Return ONLY in this exact format, nothing else:
 IMPORTANCE: high|low
 POST:
 <the post text>`;
 
 export function buildPrompt(item) {
   const source = item.sourceName ? `Source: ${item.sourceName}\n` : '';
+  const profile = item.sourceProfile ? `Source profile: ${item.sourceProfile}\n` : '';
   const link = item.url ? `Link: ${item.url}\n` : '';
-  return `${source}${link}Headline: ${item.title}\n\nContent:\n${item.content || '(no content provided)'}`;
+  return `${source}${profile}${link}Headline: ${item.title}\n\nContent:\n${item.content || '(no content provided)'}`;
 }
 
-export function buildPostText({ post, title, channelUsername }) {
-  const body = sanitizeHtml(post || title || '');
-  const signature = channelUsername ? `\n\n${channelUsername}` : '';
-  return directionSafe(`${body}${signature}`);
-}
-
-export function postKeyboard(url) {
-  if (!url) return undefined;
-  return {
-    inline_keyboard: [[{ text: '🔗 منبع خبر / Source', url }]],
-  };
+export function buildPostText({ post, title, sourceLabel, channelUsername }) {
+  const body = sanitizeHtml(normalizePost(post || title || ''));
+  const sourceLine = sourceLabel ? `\n\nمنبع: ${sourceLabel}` : '';
+  const signature = channelUsername ? `\n${channelUsername}` : '';
+  return directionSafe(`${body}${sourceLine}${signature}`);
 }
 
 export function approvalKeyboard(itemId) {

@@ -22,14 +22,14 @@ var PROVIDERS = {
   }
 };
 var DEFAULT_SOURCES = [
-  { id: "bbc-persian", type: "rss", url: "http://www.bbc.co.uk/persian/index.xml", name: "BBC Persian", active: true },
-  { id: "isna", type: "rss", url: "https://www.isna.ir/rss", name: "ISNA (\u0627\u06CC\u0633\u0646\u0627)", active: true },
-  { id: "hamshahri", type: "rss", url: "https://www.hamshahrionline.ir/rss", name: "Hamshahri Online (\u0647\u0645\u0634\u0647\u0631\u06CC)", active: true },
-  { id: "tabnak", type: "rss", url: "https://www.tabnak.ir/fa/rss/allnews", name: "Tabnak (\u062A\u0627\u0628\u0646\u0627\u06A9)", active: true },
-  { id: "zoomit", type: "rss", url: "https://www.zoomit.ir/rss/", name: "Zoomit (\u0632\u0648\u0645\u06CC\u062A)", active: true },
-  { id: "aljazeera", type: "rss", url: "https://www.aljazeera.com/xml/rss/all.xml", name: "Al Jazeera", active: true },
-  { id: "bbc-world", type: "rss", url: "http://feeds.bbci.co.uk/news/rss.xml", name: "BBC World", active: true },
-  { id: "middle-east-eye", type: "rss", url: "https://www.middleeasteye.net/rss", name: "Middle East Eye", active: true }
+  { id: "bbc-persian", type: "rss", url: "http://www.bbc.co.uk/persian/index.xml", name: "BBC Persian", label: "\u0628\u06CC \u0628\u06CC \u0633\u06CC \u0641\u0627\u0631\u0633\u06CC", profile: "International Persian service - reliable for Iran and Middle East coverage", active: true },
+  { id: "isna", type: "rss", url: "https://www.isna.ir/rss", name: "ISNA (\u0627\u06CC\u0633\u0646\u0627)", label: "\u0627\u06CC\u0633\u0646\u0627", profile: "Iranian state news agency - official narrative, lower priority for auto-publish", active: true },
+  { id: "hamshahri", type: "rss", url: "https://www.hamshahrionline.ir/rss", name: "Hamshahri Online (\u0647\u0645\u0634\u0647\u0631\u06CC)", label: "\u0647\u0645\u0634\u0647\u0631\u06CC", profile: "Iranian newspaper - mostly domestic and local news, low auto-publish priority", active: true },
+  { id: "tabnak", type: "rss", url: "https://www.tabnak.ir/fa/rss/allnews", name: "Tabnak (\u062A\u0627\u0628\u0646\u0627\u06A9)", label: "\u062A\u0627\u0628\u0646\u0627\u06A9", profile: "Iranian outlet - mixed domestic content, lower auto-publish priority", active: true },
+  { id: "zoomit", type: "rss", url: "https://www.zoomit.ir/rss/", name: "Zoomit (\u0632\u0648\u0645\u06CC\u062A)", label: "\u0632\u0648\u0645\u06CC\u062A", profile: "Technology news - never auto-publish for a politics and war channel", active: true },
+  { id: "aljazeera", type: "rss", url: "https://www.aljazeera.com/xml/rss/all.xml", name: "Al Jazeera", label: "\u0627\u0644\u062C\u0632\u06CC\u0631\u0647", profile: "International broadcaster - strong Middle East coverage, high priority", active: true },
+  { id: "bbc-world", type: "rss", url: "http://feeds.bbci.co.uk/news/rss.xml", name: "BBC World", label: "\u0628\u06CC \u0628\u06CC \u0633\u06CC", profile: "International - war and geopolitics, high priority", active: true },
+  { id: "middle-east-eye", type: "rss", url: "https://www.middleeasteye.net/rss", name: "Middle East Eye", label: "\u0645\u06CC\u062F\u0644 \u0627\u06CC\u0633\u062A \u0622\u06CC", profile: "Middle East focused analysis - high priority", active: true }
 ];
 var DEFAULTS = {
   autoPublish: false,
@@ -218,6 +218,7 @@ var LRI = "\u2066";
 var PDI = "\u2069";
 var SKIP_RE = /(<[^>]+>|&[a-zA-Z][a-zA-Z0-9]*;)/g;
 var LATIN_RE = /[A-Za-z0-9][A-Za-z0-9@._:+\-/%#]*/g;
+var EMOJI_ONLY_RE = /^[\p{Extended_Pictographic}\p{Regional_Indicator}\uFE0F\u200D\s]+$/u;
 function directionSafe(text) {
   if (typeof text !== "string" || text.length === 0) return text;
   return text.split(SKIP_RE).map((part) => part.startsWith("<") || part.startsWith("&") ? part : part.replace(LATIN_RE, (m) => `${LRI}${m}${PDI}`)).join("");
@@ -226,45 +227,53 @@ function sanitizeHtml(text) {
   if (typeof text !== "string" || text.length === 0) return text;
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/&lt;b&gt;/g, "<b>").replace(/&lt;\/b&gt;/g, "</b>");
 }
+function normalizePost(text) {
+  if (typeof text !== "string" || text.length === 0) return text;
+  const lines = text.split("\n");
+  if (lines.length > 1 && EMOJI_ONLY_RE.test(lines[0])) {
+    return `${lines[0].trim()} ${lines.slice(1).join("\n")}`;
+  }
+  return text;
+}
 
 // tgcloud/lib/format.js
-var SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for a popular Telegram news channel.
-Rules:
-- Write in natural, fluent, engaging Persian.
-- Start the post with 1-3 relevant emojis or flags that match the news (for example \u{1F1FA}\u{1F1F8}\u{1F4A5}\u{1F1EE}\u{1F1F7} for a US-Iran conflict, \u{1F6A8} for breaking news, \u{1F1FE}\u{1F1EA} for Yemen news). Keep it tasteful.
-- First line: a catchy but accurate headline in bold using HTML tags <b>...</b>. Use <b> ONLY for the headline \u2014 no other HTML tags, no markdown **.
-- Then a short lead of 1-3 sentences.
-- For major news, add 1-2 short paragraphs with the key details and a brief analytical note about why it matters. For minor news, keep it to 1-2 sentences total.
-- Write in plain paragraphs, no bullet lists.
-- Preserve all facts: names, numbers, dates, places. Never invent facts.
-- Keep proper nouns, brand names and technical terms in their original language when needed.
-- Do NOT include any source link, source name, or channel signature in your answer \u2014 the bot adds those separately.
-- Return ONLY in this exact format, nothing else:
+var SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for "Iran Line", a Telegram channel focused on Iran, the Middle East, the United States and Israel \u2014 especially war, security, politics and economy news related to Iran's regional role.
+
+Format rules:
+- Write in natural, fluent, friendly Persian.
+- Start with 1 to 3 relevant emojis or flags that match the news (for example \u{1F6A8} for breaking news, \u{1F1FA}\u{1F1F8}\u{1F4A5}\u{1F1EE}\u{1F1F7} for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space \u2014 never on a separate line. Never use more than 3 emojis.
+- First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags).
+- Then 2-4 short, friendly sentences or short lines summarizing the key points. Keep it brief: about 60-90 words for minor news; up to 150 words for major news with one short analytical sentence about why it matters.
+- Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
+
+Importance rules:
+- "high" ONLY for news directly about Iran, the Middle East, the USA or Israel \u2014 especially war, security, politics and economy tied to Iran's regional role.
+- "low" for domestic routine news, local ceremonies, religious festivals, product launches, technology, sports, or other countries' news unrelated to Iran's region.
+
+Return ONLY in this exact format, nothing else:
 IMPORTANCE: high|low
 POST:
 <the post text>`;
 function buildPrompt(item) {
   const source = item.sourceName ? `Source: ${item.sourceName}
 ` : "";
+  const profile = item.sourceProfile ? `Source profile: ${item.sourceProfile}
+` : "";
   const link = item.url ? `Link: ${item.url}
 ` : "";
-  return `${source}${link}Headline: ${item.title}
+  return `${source}${profile}${link}Headline: ${item.title}
 
 Content:
 ${item.content || "(no content provided)"}`;
 }
-function buildPostText({ post, title, channelUsername }) {
-  const body = sanitizeHtml(post || title || "");
-  const signature = channelUsername ? `
+function buildPostText({ post, title, sourceLabel, channelUsername }) {
+  const body = sanitizeHtml(normalizePost(post || title || ""));
+  const sourceLine = sourceLabel ? `
 
+\u0645\u0646\u0628\u0639: ${sourceLabel}` : "";
+  const signature = channelUsername ? `
 ${channelUsername}` : "";
-  return directionSafe(`${body}${signature}`);
-}
-function postKeyboard(url) {
-  if (!url) return void 0;
-  return {
-    inline_keyboard: [[{ text: "\u{1F517} \u0645\u0646\u0628\u0639 \u062E\u0628\u0631 / Source", url }]]
-  };
+  return directionSafe(`${body}${sourceLine}${signature}`);
 }
 function approvalKeyboard(itemId) {
   return {
@@ -294,30 +303,33 @@ async function telegramFileBytes(env, fileId) {
   if (!res.ok) throw new Error(`file download HTTP ${res.status}`);
   return new Uint8Array(await res.arrayBuffer());
 }
-async function sendPhoto(env, chatId, bytes, caption, replyMarkup) {
+async function sendPhoto(env, chatId, bytes, caption) {
   const form = new FormData();
   form.append("chat_id", String(chatId));
   form.append("photo", new Blob([bytes], { type: "image/jpeg" }), "photo.jpg");
   form.append("caption", caption.slice(0, 1e3));
   form.append("parse_mode", "HTML");
-  if (replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
   const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: "POST", body: form });
   const data = await res.json();
   if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
   return data.result;
 }
 async function publishItem(env, tg, channelId, item, channelUsername) {
-  const text = buildPostText({ post: item.post, title: item.title, channelUsername });
-  const replyMarkup = postKeyboard(item.url);
+  const text = buildPostText({
+    post: item.post,
+    title: item.title,
+    sourceLabel: item.sourceLabel || item.sourceName,
+    channelUsername
+  });
   if (item.photoFileId || item.imageUrl) {
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
-      return await sendPhoto(env, channelId, bytes, text, replyMarkup);
+      return await sendPhoto(env, channelId, bytes, text);
     } catch (e) {
       console.warn("photo publish failed, falling back to text only", { error: e.message });
     }
   }
-  return tg("sendMessage", { chat_id: channelId, text, reply_markup: replyMarkup });
+  return tg("sendMessage", { chat_id: channelId, text });
 }
 
 // tgcloud/lib/llm.js
@@ -393,6 +405,28 @@ async function generatePost({ fetchFn, providers, item }) {
   throw new Error(`All LLM providers failed -> ${errors.join(" | ")}`);
 }
 
+// cloudflare/src/channel.js
+async function fetchUsername(tg, chatId) {
+  try {
+    const chat = await tg("getChat", { chat_id: chatId });
+    return chat.username ? `@${chat.username}` : null;
+  } catch (e) {
+    console.warn("getChat failed", { error: e.message });
+    return null;
+  }
+}
+async function setChannel(store, tg, chatId) {
+  await store.setSetting("channel_id", chatId);
+  await store.setSetting("channel_username", await fetchUsername(tg, chatId));
+}
+async function resolveChannelUsername(store, tg, channelId) {
+  const existing = await store.getSetting("channel_username", null);
+  if (existing) return existing;
+  const username = await fetchUsername(tg, channelId);
+  if (username) await store.setSetting("channel_username", username);
+  return username;
+}
+
 // cloudflare/src/processor.js
 function llmProvidersFromEnv(env) {
   const providers = [];
@@ -410,6 +444,28 @@ async function notifyAdmins(store, tg, text, replyMarkup) {
     }
   }
 }
+async function resolveImage(item) {
+  if (item.imageUrl || !item.url) return;
+  try {
+    const res = await fetch(item.url);
+    if (!res.ok) return;
+    const html = await res.text();
+    const patterns = [
+      /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
+      /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i
+    ];
+    for (const pattern of patterns) {
+      const match = html.match(pattern);
+      if (match) {
+        item.imageUrl = match[1];
+        return;
+      }
+    }
+  } catch (e) {
+    console.warn("og:image lookup failed", { url: item.url, error: e.message });
+  }
+}
 function shouldPublishDirectly({ item, autoPublish, channelId }) {
   return Boolean(autoPublish && channelId && item.sourceId !== "forward" && item.importance === "high");
 }
@@ -424,15 +480,16 @@ async function processItem(store, tg, env, item) {
     const { text, importance } = await generatePost({
       fetchFn: (url, opts) => fetch(url, opts),
       providers,
-      item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName }
+      item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName, sourceProfile: item.sourceProfile }
     });
-    item.post = text;
+    item.post = normalizePost(text);
     item.importance = importance;
     item.error = null;
+    await resolveImage(item);
     const channelId = await store.getSetting("channel_id", null);
-    const channelUsername = await store.getSetting("channel_username", null);
     const autoPublish = await store.getSetting("auto_publish", DEFAULTS.autoPublish);
     if (shouldPublishDirectly({ item, autoPublish, channelId })) {
+      const channelUsername = await resolveChannelUsername(store, tg, channelId);
       await publishItem(env, tg, channelId, item, channelUsername);
       item.status = "published";
       item.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -441,7 +498,7 @@ async function processItem(store, tg, env, item) {
       const reason = item.sourceId === "forward" ? "\u0641\u0648\u0631\u0648\u0627\u0631\u062F \u0634\u0645\u0627" : `\u0627\u0647\u0645\u06CC\u062A: ${importance === "high" ? "\u0632\u06CC\u0627\u062F" : "\u06A9\u0645"}`;
       await notifyAdmins(store, tg, `\u{1F4DD} \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 \u062C\u062F\u06CC\u062F #${item.id} (${reason})
 
-${text}`, approvalKeyboard(item.id));
+${item.post}`, approvalKeyboard(item.id));
     }
   } catch (e) {
     item.retries = (item.retries || 0) + 1;
@@ -468,6 +525,8 @@ async function scan(store, tg, env) {
           guid,
           sourceId: source.id,
           sourceName: source.name,
+          sourceLabel: source.label || source.name,
+          sourceProfile: source.profile || null,
           title: (feedItem.title || "(untitled)").slice(0, 500),
           url: cleanUrl(feedItem.link),
           content: feedItem.content || "",
@@ -510,15 +569,6 @@ var HELP = `\u{1F5DE} \u0627\u06CC\u0631\u0627\u0646 \u0644\u0627\u06CC\u0646 | 
 \u06A9\u0644\u06CC\u062F\u0647\u0627\u06CC API \u0641\u0642\u0637 \u0627\u0632 \u0637\u0631\u06CC\u0642 Cloudflare Secrets \u062A\u0646\u0638\u06CC\u0645 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.`;
 async function reply(tg, chatId, text, extra = {}) {
   return tg("sendMessage", { chat_id: chatId, text: directionSafe(sanitizeHtml(text)), ...extra });
-}
-async function setChannel(store, tg, chatId) {
-  await store.setSetting("channel_id", chatId);
-  try {
-    const chat = await tg("getChat", { chat_id: chatId });
-    await store.setSetting("channel_username", chat.username ? `@${chat.username}` : null);
-  } catch (e) {
-    console.warn("getChat failed", { error: e.message });
-  }
 }
 async function handleMessage(store, tg, env, message) {
   const text = message.text || "";
@@ -688,7 +738,7 @@ async function handleCallback(store, tg, env, query) {
   if (item.status === "published") return answer("\u2705 \u0627\u06CC\u0646 \u062E\u0628\u0631 \u0642\u0628\u0644\u0627\u064B \u0645\u0646\u062A\u0634\u0631 \u0634\u062F\u0647 \u0627\u0633\u062A.");
   const channelId = await store.getSetting("channel_id", null);
   if (channelId === null) return answer("\u274C \u0627\u0628\u062A\u062F\u0627 \u06A9\u0627\u0646\u0627\u0644 \u0631\u0627 \u062A\u0646\u0638\u06CC\u0645 \u06A9\u0646\u06CC\u062F");
-  const channelUsername = await store.getSetting("channel_username", null);
+  const channelUsername = await resolveChannelUsername(store, tg, channelId);
   try {
     await publishItem(env, tg, channelId, item, channelUsername);
     item.status = "published";

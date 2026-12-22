@@ -1,9 +1,10 @@
 import { parseFeed, itemGuid, cleanUrl } from '../../tgcloud/lib/rss.js';
 import { generatePost } from '../../tgcloud/lib/llm.js';
 import { approvalKeyboard } from '../../tgcloud/lib/format.js';
-import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
+import { directionSafe, sanitizeHtml, normalizePost } from '../../tgcloud/lib/text.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
 import { publishItem } from './publisher.js';
+import { resolveChannelUsername } from './channel.js';
 
 function llmProvidersFromEnv(env) {
   const providers = [];
@@ -23,6 +24,29 @@ async function notifyAdmins(store, tg, text, replyMarkup) {
   }
 }
 
+async function resolveImage(item) {
+  if (item.imageUrl || !item.url) return;
+  try {
+    const res = await fetch(item.url);
+    if (!res.ok) return;
+    const html = await res.text();
+    const patterns = [
+      /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
+      /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
+    ];
+    for (const pattern of patterns) {
+      const match = html.match(pattern);
+      if (match) {
+        item.imageUrl = match[1];
+        return;
+      }
+    }
+  } catch (e) {
+    console.warn('og:image lookup failed', { url: item.url, error: e.message });
+  }
+}
+
 export function shouldPublishDirectly({ item, autoPublish, channelId }) {
   return Boolean(autoPublish && channelId && item.sourceId !== 'forward' && item.importance === 'high');
 }
@@ -38,22 +62,23 @@ export async function processItem(store, tg, env, item) {
     const { text, importance } = await generatePost({
       fetchFn: (url, opts) => fetch(url, opts),
       providers,
-      item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName },
+      item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName, sourceProfile: item.sourceProfile },
     });
-    item.post = text;
+    item.post = normalizePost(text);
     item.importance = importance;
     item.error = null;
+    await resolveImage(item);
     const channelId = await store.getSetting('channel_id', null);
-    const channelUsername = await store.getSetting('channel_username', null);
     const autoPublish = await store.getSetting('auto_publish', DEFAULTS.autoPublish);
     if (shouldPublishDirectly({ item, autoPublish, channelId })) {
+      const channelUsername = await resolveChannelUsername(store, tg, channelId);
       await publishItem(env, tg, channelId, item, channelUsername);
       item.status = 'published';
       item.publishedAt = new Date().toISOString();
     } else {
       item.status = 'draft';
       const reason = item.sourceId === 'forward' ? 'فوروارد شما' : `اهمیت: ${importance === 'high' ? 'زیاد' : 'کم'}`;
-      await notifyAdmins(store, tg, `📝 پیش‌نویس جدید #${item.id} (${reason})\n\n${text}`, approvalKeyboard(item.id));
+      await notifyAdmins(store, tg, `📝 پیش‌نویس جدید #${item.id} (${reason})\n\n${item.post}`, approvalKeyboard(item.id));
     }
   } catch (e) {
     item.retries = (item.retries || 0) + 1;
@@ -81,6 +106,8 @@ export async function scan(store, tg, env) {
           guid,
           sourceId: source.id,
           sourceName: source.name,
+          sourceLabel: source.label || source.name,
+          sourceProfile: source.profile || null,
           title: (feedItem.title || '(untitled)').slice(0, 500),
           url: cleanUrl(feedItem.link),
           content: feedItem.content || '',

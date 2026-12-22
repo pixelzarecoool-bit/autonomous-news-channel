@@ -3,6 +3,7 @@ import { approvalKeyboard } from '../../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
 import { processItem, scan } from './processor.js';
+import { setChannel, resolveChannelUsername } from './channel.js';
 
 const HELP = `🗞 ایران لاین | Iran Line News
 
@@ -22,16 +23,6 @@ const HELP = `🗞 ایران لاین | Iran Line News
 
 async function reply(tg, chatId, text, extra = {}) {
   return tg('sendMessage', { chat_id: chatId, text: directionSafe(sanitizeHtml(text)), ...extra });
-}
-
-async function setChannel(store, tg, chatId) {
-  await store.setSetting('channel_id', chatId);
-  try {
-    const chat = await tg('getChat', { chat_id: chatId });
-    await store.setSetting('channel_username', chat.username ? `@${chat.username}` : null);
-  } catch (e) {
-    console.warn('getChat failed', { error: e.message });
-  }
 }
 
 export async function handleMessage(store, tg, env, message) {
@@ -203,7 +194,7 @@ export async function handleCallback(store, tg, env, query) {
   if (item.status === 'published') return answer('✅ این خبر قبلاً منتشر شده است.');
   const channelId = await store.getSetting('channel_id', null);
   if (channelId === null) return answer('❌ ابتدا کانال را تنظیم کنید');
-  const channelUsername = await store.getSetting('channel_username', null);
+  const channelUsername = await resolveChannelUsername(store, tg, channelId);
   try {
     await publishItem(env, tg, channelId, item, channelUsername);
     item.status = 'published';

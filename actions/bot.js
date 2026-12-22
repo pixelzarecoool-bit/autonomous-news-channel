@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseFeed, itemGuid, hashText, cleanUrl } from '../tgcloud/lib/rss.js';
-import { buildPostText, postKeyboard, approvalKeyboard } from '../tgcloud/lib/format.js';
-import { directionSafe, sanitizeHtml } from '../tgcloud/lib/text.js';
+import { buildPostText, approvalKeyboard } from '../tgcloud/lib/format.js';
+import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
 import { DEFAULT_SOURCES, DEFAULTS } from '../tgcloud/lib/config.js';
 
@@ -99,13 +99,12 @@ async function telegramFileBytes(fileId) {
   return new Uint8Array(await res.arrayBuffer());
 }
 
-async function sendPhoto(chatId, bytes, caption, replyMarkup) {
+async function sendPhoto(chatId, bytes, caption) {
   const form = new FormData();
   form.append('chat_id', String(chatId));
   form.append('photo', new Blob([bytes], { type: 'image/jpeg' }), 'photo.jpg');
   form.append('caption', caption.slice(0, 1000));
   form.append('parse_mode', 'HTML');
-  if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
   const res = await fetch(`https://api.telegram.org/bot${TOKEN}/sendPhoto`, { method: 'POST', body: form });
   const data = await res.json();
   if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
@@ -113,17 +112,24 @@ async function sendPhoto(chatId, bytes, caption, replyMarkup) {
 }
 
 async function publishItem(state, item) {
-  const text = buildPostText({ post: item.post, title: item.title, channelUsername: state.channelUsername });
-  const replyMarkup = postKeyboard(item.url);
+  if (!state.channelUsername && state.channelId) {
+    try {
+      const chat = await tg('getChat', { chat_id: state.channelId });
+      state.channelUsername = chat.username ? `@${chat.username}` : null;
+    } catch (e) {
+      console.warn('getChat failed', { error: e.message });
+    }
+  }
+  const text = buildPostText({ post: item.post, title: item.title, sourceLabel: item.sourceLabel || item.sourceName, channelUsername: state.channelUsername });
   if (item.photoFileId || item.imageUrl) {
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(item.photoFileId) : await fetchBytes(item.imageUrl);
-      return await sendPhoto(state.channelId, bytes, text, replyMarkup);
+      return await sendPhoto(state.channelId, bytes, text);
     } catch (e) {
       console.warn('photo publish failed, falling back to text only', { error: e.message });
     }
   }
-  return tg('sendMessage', { chat_id: state.channelId, text, reply_markup: replyMarkup });
+  return tg('sendMessage', { chat_id: state.channelId, text });
 }
 
 export function shouldPublishDirectly({ item, autoPublish, channelId }) {
@@ -143,7 +149,7 @@ async function processItem(state, item) {
       providers,
       item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName },
     });
-    item.post = text;
+    item.post = normalizePost(text);
     item.importance = importance;
     item.error = null;
     if (shouldPublishDirectly({ item, autoPublish: state.autoPublish, channelId: state.channelId })) {
@@ -182,6 +188,8 @@ async function scan(state) {
           guid,
           sourceId: source.id,
           sourceName: source.name,
+          sourceLabel: source.label || source.name,
+          sourceProfile: source.profile || null,
           title: (item.title || '(untitled)').slice(0, 500),
           url: cleanUrl(item.link),
           content: item.content || '',
