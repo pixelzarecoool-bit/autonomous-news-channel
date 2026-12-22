@@ -113,7 +113,7 @@ export async function handleMessage(store, tg, env, message) {
     return reply(tg, message.chat.id, '📥 دریافت شد و پردازش شد. نتیجه در /queue یا کانال می‌آید.');
   }
 
-  const adminCommands = ['/setchannel', '/setusername', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, '⛔ این دستور فقط برای مدیر ربات است.');
     switch (command) {
@@ -124,9 +124,26 @@ export async function handleMessage(store, tg, env, message) {
         return reply(tg, message.chat.id, `✅ کانال مقصد تنظیم شد: ${id}`);
       }
       case '/setusername': {
-        const username = args[0] ? (args[0].startsWith('@') ? args[0] : `@${args[0]}`) : null;
+        const current = await store.getSetting('channel_username', null);
+        if (!args[0]) {
+          return reply(tg, message.chat.id, `امضای فعلی: ${current ?? 'تنظیم نشده'}\nکاربرد: /setusername @username یا /setusername off`);
+        }
+        if (args[0].toLowerCase() === 'off') {
+          await store.setSetting('channel_username', null);
+          return reply(tg, message.chat.id, '✅ امضای کانال پاک شد.');
+        }
+        const username = args[0].startsWith('@') ? args[0] : `@${args[0]}`;
         await store.setSetting('channel_username', username);
-        return reply(tg, message.chat.id, username ? `✅ امضای کانال تنظیم شد: ${username}` : '✅ امضای کانال پاک شد.');
+        return reply(tg, message.chat.id, `✅ امضای کانال تنظیم شد: ${username}`);
+      }
+      case '/source': {
+        const current = await store.getSetting('show_source', true);
+        const mode = (args[0] || '').toLowerCase();
+        if (!['on', 'off'].includes(mode)) {
+          return reply(tg, message.chat.id, `وضعیت نمایش منبع: ${current ? 'روشن' : 'خاموش'}\nکاربرد: /source <on|off>`);
+        }
+        await store.setSetting('show_source', mode === 'on');
+        return reply(tg, message.chat.id, mode === 'on' ? '✅ نام منبع در پست‌ها نمایش داده می‌شود.' : '⏸ نام منبع در پست‌ها مخفی شد.');
       }
       case '/addsource': {
         const url = args[0];
@@ -195,8 +212,9 @@ export async function handleCallback(store, tg, env, query) {
   const channelId = await store.getSetting('channel_id', null);
   if (channelId === null) return answer('❌ ابتدا کانال را تنظیم کنید');
   const channelUsername = await resolveChannelUsername(store, tg, channelId);
+  const includeSource = await store.getSetting('show_source', true);
   try {
-    await publishItem(env, tg, channelId, item, channelUsername);
+    await publishItem(env, tg, channelId, item, channelUsername, includeSource);
     item.status = 'published';
     item.publishedAt = new Date().toISOString();
     await store.updateItem(item);

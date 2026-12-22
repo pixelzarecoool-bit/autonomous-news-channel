@@ -32,7 +32,8 @@ test('buildPostText returns direction-safe output with channel signature', () =>
   const text = buildPostText({ post: 'تیتر خبر با Groq', title: 'T', sourceLabel: 'بی بی سی', channelUsername: '@IranLineNews' });
   assert.ok(text.includes(`${LRI}Groq${PDI}`));
   assert.ok(text.includes('منبع:'));
-  assert.ok(text.includes('IranLineNews'));
+  assert.ok(text.includes('\n@IranLineNews'));
+  assert.ok(!text.includes(`${LRI}IranLineNews`));
   assert.ok(!text.includes('http'));
 });
 

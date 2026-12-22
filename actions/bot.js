@@ -5,7 +5,7 @@ import { parseFeed, itemGuid, hashText, cleanUrl } from '../tgcloud/lib/rss.js';
 import { buildPostText, approvalKeyboard } from '../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
-import { DEFAULT_SOURCES, DEFAULTS } from '../tgcloud/lib/config.js';
+import { DEFAULT_SOURCES, DEFAULTS, mergeSources } from '../tgcloud/lib/config.js';
 
 const STATE_PATH = process.env.STATE_PATH || 'state/state.json';
 const DRY_RUN = process.env.DRY_RUN === '1';
@@ -33,6 +33,7 @@ function defaultState() {
     channelId: null,
     channelUsername: null,
     autoPublish: false,
+    showSource: true,
     sources: DEFAULT_SOURCES.map((s) => ({ ...s })),
     updateOffset: 0,
     nextItemId: 1,
@@ -45,7 +46,7 @@ export function loadState(statePath = STATE_PATH) {
   const base = defaultState();
   if (!fs.existsSync(statePath)) return base;
   const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-  return { ...base, ...saved, sources: saved.sources ?? base.sources };
+  return { ...base, ...saved, sources: mergeSources(saved.sources ?? null) };
 }
 
 export function saveState(state, statePath = STATE_PATH) {
@@ -120,7 +121,7 @@ async function publishItem(state, item) {
       console.warn('getChat failed', { error: e.message });
     }
   }
-  const text = buildPostText({ post: item.post, title: item.title, sourceLabel: item.sourceLabel || item.sourceName, channelUsername: state.channelUsername });
+  const text = buildPostText({ post: item.post, title: item.title, sourceLabel: item.sourceLabel || item.sourceName, channelUsername: state.channelUsername, includeSource: state.showSource !== false });
   if (item.photoFileId || item.imageUrl) {
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(item.photoFileId) : await fetchBytes(item.imageUrl);
@@ -315,7 +316,7 @@ async function handleMessage(state, message) {
     return reply(message.chat.id, '📥 دریافت شد و پردازش شد. نتیجه در /queue یا کانال می‌آید.');
   }
 
-  const adminCommands = ['/setchannel', '/setusername', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(message.chat.id, '⛔ این دستور فقط برای مدیر ربات است.');
     switch (command) {
@@ -332,9 +333,24 @@ async function handleMessage(state, message) {
         return reply(message.chat.id, `✅ کانال مقصد تنظیم شد: ${id}`);
       }
       case '/setusername': {
-        const username = args[0] ? (args[0].startsWith('@') ? args[0] : `@${args[0]}`) : null;
+        if (!args[0]) {
+          return reply(message.chat.id, `امضای فعلی: ${state.channelUsername ?? 'تنظیم نشده'}\nکاربرد: /setusername @username یا /setusername off`);
+        }
+        if (args[0].toLowerCase() === 'off') {
+          state.channelUsername = null;
+          return reply(message.chat.id, '✅ امضای کانال پاک شد.');
+        }
+        const username = args[0].startsWith('@') ? args[0] : `@${args[0]}`;
         state.channelUsername = username;
-        return reply(message.chat.id, username ? `✅ امضای کانال تنظیم شد: ${username}` : '✅ امضای کانال پاک شد.');
+        return reply(message.chat.id, `✅ امضای کانال تنظیم شد: ${username}`);
+      }
+      case '/source': {
+        const mode = (args[0] || '').toLowerCase();
+        if (!['on', 'off'].includes(mode)) {
+          return reply(message.chat.id, `وضعیت نمایش منبع: ${state.showSource !== false ? 'روشن' : 'خاموش'}\nکاربرد: /source <on|off>`);
+        }
+        state.showSource = mode === 'on';
+        return reply(message.chat.id, mode === 'on' ? '✅ نام منبع در پست‌ها نمایش داده می‌شود.' : '⏸ نام منبع در پست‌ها مخفی شد.');
       }
       case '/addsource': {
         const url = args[0];

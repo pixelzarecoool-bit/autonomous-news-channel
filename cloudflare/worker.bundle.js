@@ -31,6 +31,11 @@ var DEFAULT_SOURCES = [
   { id: "bbc-world", type: "rss", url: "http://feeds.bbci.co.uk/news/rss.xml", name: "BBC World", label: "\u0628\u06CC \u0628\u06CC \u0633\u06CC", profile: "International - war and geopolitics, high priority", active: true },
   { id: "middle-east-eye", type: "rss", url: "https://www.middleeasteye.net/rss", name: "Middle East Eye", label: "\u0645\u06CC\u062F\u0644 \u0627\u06CC\u0633\u062A \u0622\u06CC", profile: "Middle East focused analysis - high priority", active: true }
 ];
+function mergeSources(stored) {
+  if (!Array.isArray(stored)) return DEFAULT_SOURCES.map((s) => ({ ...s }));
+  const defaultsById = new Map(DEFAULT_SOURCES.map((d) => [d.id, d]));
+  return stored.map((s) => ({ ...defaultsById.get(s.id) || {}, ...s }));
+}
 var DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,
@@ -54,8 +59,7 @@ function createStore(env) {
     await DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, JSON.stringify(value)).run();
   }
   async function getSources() {
-    const sources = await getSetting("sources", null);
-    return Array.isArray(sources) ? sources : DEFAULT_SOURCES.map((s) => ({ ...s }));
+    return mergeSources(await getSetting("sources", null));
   }
   async function setSources(sources) {
     await setSetting("sources", sources);
@@ -243,7 +247,7 @@ Format rules:
 - Write in natural, fluent, friendly Persian.
 - Start with 1 to 3 relevant emojis or flags that match the news (for example \u{1F6A8} for breaking news, \u{1F1FA}\u{1F1F8}\u{1F4A5}\u{1F1EE}\u{1F1F7} for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space \u2014 never on a separate line. Never use more than 3 emojis.
 - First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags).
-- Then 2-4 short, friendly sentences or short lines summarizing the key points. Keep it brief: about 60-90 words for minor news; up to 150 words for major news with one short analytical sentence about why it matters.
+- Then vary length deliberately per item, like top Telegram channels: for some items output ONLY the emoji + bold headline; for others the headline plus 1 short paragraph (1-2 sentences); for major news the headline plus up to 2 short paragraphs and one short analytical sentence about why it matters. Keep every post concise and friendly.
 - Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
 
 Importance rules:
@@ -266,14 +270,15 @@ function buildPrompt(item) {
 Content:
 ${item.content || "(no content provided)"}`;
 }
-function buildPostText({ post, title, sourceLabel, channelUsername }) {
+function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true }) {
   const body = sanitizeHtml(normalizePost(post || title || ""));
-  const sourceLine = sourceLabel ? `
+  const sourceLine = includeSource && sourceLabel ? `
 
 \u0645\u0646\u0628\u0639: ${sourceLabel}` : "";
+  const text = directionSafe(`${body}${sourceLine}`);
   const signature = channelUsername ? `
 ${channelUsername}` : "";
-  return directionSafe(`${body}${sourceLine}${signature}`);
+  return `${text}${signature}`;
 }
 function approvalKeyboard(itemId) {
   return {
@@ -314,12 +319,13 @@ async function sendPhoto(env, chatId, bytes, caption) {
   if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
   return data.result;
 }
-async function publishItem(env, tg, channelId, item, channelUsername) {
+async function publishItem(env, tg, channelId, item, channelUsername, includeSource = true) {
   const text = buildPostText({
     post: item.post,
     title: item.title,
     sourceLabel: item.sourceLabel || item.sourceName,
-    channelUsername
+    channelUsername,
+    includeSource
   });
   if (item.photoFileId || item.imageUrl) {
     try {
@@ -490,7 +496,8 @@ async function processItem(store, tg, env, item) {
     const autoPublish = await store.getSetting("auto_publish", DEFAULTS.autoPublish);
     if (shouldPublishDirectly({ item, autoPublish, channelId })) {
       const channelUsername = await resolveChannelUsername(store, tg, channelId);
-      await publishItem(env, tg, channelId, item, channelUsername);
+      const includeSource = await store.getSetting("show_source", true);
+      await publishItem(env, tg, channelId, item, channelUsername, includeSource);
       item.status = "published";
       item.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
     } else {
@@ -654,7 +661,7 @@ async function handleMessage(store, tg, env, message) {
     await processItem(store, tg, env, item);
     return reply(tg, message.chat.id, "\u{1F4E5} \u062F\u0631\u06CC\u0627\u0641\u062A \u0634\u062F \u0648 \u067E\u0631\u062F\u0627\u0632\u0634 \u0634\u062F. \u0646\u062A\u06CC\u062C\u0647 \u062F\u0631 /queue \u06CC\u0627 \u06A9\u0627\u0646\u0627\u0644 \u0645\u06CC\u200C\u0622\u06CC\u062F.");
   }
-  const adminCommands = ["/setchannel", "/setusername", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];
+  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, "\u26D4 \u0627\u06CC\u0646 \u062F\u0633\u062A\u0648\u0631 \u0641\u0642\u0637 \u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631 \u0631\u0628\u0627\u062A \u0627\u0633\u062A.");
     switch (command) {
@@ -665,9 +672,28 @@ async function handleMessage(store, tg, env, message) {
         return reply(tg, message.chat.id, `\u2705 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${id}`);
       }
       case "/setusername": {
-        const username = args[0] ? args[0].startsWith("@") ? args[0] : `@${args[0]}` : null;
+        const current = await store.getSetting("channel_username", null);
+        if (!args[0]) {
+          return reply(tg, message.chat.id, `\u0627\u0645\u0636\u0627\u06CC \u0641\u0639\u0644\u06CC: ${current ?? "\u062A\u0646\u0638\u06CC\u0645 \u0646\u0634\u062F\u0647"}
+\u06A9\u0627\u0631\u0628\u0631\u062F: /setusername @username \u06CC\u0627 /setusername off`);
+        }
+        if (args[0].toLowerCase() === "off") {
+          await store.setSetting("channel_username", null);
+          return reply(tg, message.chat.id, "\u2705 \u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 \u067E\u0627\u06A9 \u0634\u062F.");
+        }
+        const username = args[0].startsWith("@") ? args[0] : `@${args[0]}`;
         await store.setSetting("channel_username", username);
-        return reply(tg, message.chat.id, username ? `\u2705 \u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${username}` : "\u2705 \u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 \u067E\u0627\u06A9 \u0634\u062F.");
+        return reply(tg, message.chat.id, `\u2705 \u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${username}`);
+      }
+      case "/source": {
+        const current = await store.getSetting("show_source", true);
+        const mode = (args[0] || "").toLowerCase();
+        if (!["on", "off"].includes(mode)) {
+          return reply(tg, message.chat.id, `\u0648\u0636\u0639\u06CC\u062A \u0646\u0645\u0627\u06CC\u0634 \u0645\u0646\u0628\u0639: ${current ? "\u0631\u0648\u0634\u0646" : "\u062E\u0627\u0645\u0648\u0634"}
+\u06A9\u0627\u0631\u0628\u0631\u062F: /source <on|off>`);
+        }
+        await store.setSetting("show_source", mode === "on");
+        return reply(tg, message.chat.id, mode === "on" ? "\u2705 \u0646\u0627\u0645 \u0645\u0646\u0628\u0639 \u062F\u0631 \u067E\u0633\u062A\u200C\u0647\u0627 \u0646\u0645\u0627\u06CC\u0634 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F." : "\u23F8 \u0646\u0627\u0645 \u0645\u0646\u0628\u0639 \u062F\u0631 \u067E\u0633\u062A\u200C\u0647\u0627 \u0645\u062E\u0641\u06CC \u0634\u062F.");
       }
       case "/addsource": {
         const url = args[0];
@@ -739,8 +765,9 @@ async function handleCallback(store, tg, env, query) {
   const channelId = await store.getSetting("channel_id", null);
   if (channelId === null) return answer("\u274C \u0627\u0628\u062A\u062F\u0627 \u06A9\u0627\u0646\u0627\u0644 \u0631\u0627 \u062A\u0646\u0638\u06CC\u0645 \u06A9\u0646\u06CC\u062F");
   const channelUsername = await resolveChannelUsername(store, tg, channelId);
+  const includeSource = await store.getSetting("show_source", true);
   try {
-    await publishItem(env, tg, channelId, item, channelUsername);
+    await publishItem(env, tg, channelId, item, channelUsername, includeSource);
     item.status = "published";
     item.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
     await store.updateItem(item);
@@ -757,6 +784,7 @@ var COMMANDS = [
   { command: "setup", description: "\u0631\u0627\u0647\u200C\u0627\u0646\u062F\u0627\u0632\u06CC \u0627\u0648\u0644\u06CC\u0647 / Bootstrap admin" },
   { command: "setchannel", description: "\u062A\u0646\u0638\u06CC\u0645 \u06A9\u0627\u0646\u0627\u0644 / Set channel" },
   { command: "setusername", description: "\u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 / Channel signature" },
+  { command: "source", description: "\u0646\u0645\u0627\u06CC\u0634 \u0646\u0627\u0645 \u0645\u0646\u0628\u0639 / Source label on|off" },
   { command: "addsource", description: "\u0627\u0641\u0632\u0648\u062F\u0646 \u0645\u0646\u0628\u0639 RSS / Add RSS source" },
   { command: "sourcelist", description: "\u0644\u06CC\u0633\u062A \u0645\u0646\u0627\u0628\u0639 / List sources" },
   { command: "deletesource", description: "\u062D\u0630\u0641 \u0645\u0646\u0628\u0639 / Delete source" },

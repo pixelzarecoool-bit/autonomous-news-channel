@@ -86,8 +86,8 @@ tgcloud/handlers, tasks, schema.js, endpoints   Telegram Serverless edition
 ## Key design decisions
 
 - **HTML formatting, not markdown**: Telegram doesn't render `**`. The AI emits only `<b>` for the headline; `sanitizeHtml` escapes all other `& < >` and restores only `<b>`; every send uses `parse_mode: HTML`.
-- **No source links in posts**: sources appear only as minimal `منبع: <label>` text; tracking params are stripped by `cleanUrl`; the URL is used internally for dedup and image lookup only.
-- **Channel signature**: `@channel` is appended to every post; auto-detected with `getChat` on channel setup and re-resolved at publish time if missing (`resolveChannelUsername`).
+- **No source links in posts**: sources appear only as minimal `منبع: <label>` text (toggleable with `/source on|off`); tracking params are stripped by `cleanUrl`; the URL is used internally for dedup and image lookup only.
+- **Channel signature**: `@channel` is appended to every post **without text isolation so it stays clickable**; auto-detected with `getChat` on channel setup and re-resolved at publish time if missing (`resolveChannelUsername`).
 - **RTL safety**: `directionSafe` wraps Latin/digit runs in Unicode isolates (LRI/PDI) while skipping HTML tags and entities, so Persian/English never render jumbled.
 - **Emoji normalization**: `normalizePost` merges an emoji-only first line into the headline; the prompt caps emojis at 1–3 inline.
 - **Importance = beat**: the prompt defines `high` strictly as Iran / Middle East / USA / Israel war-security-politics-economy news; each source carries a `profile` (and Persian `label`) fed to the model, so state Iranian outlets and tech feeds are steered away from auto-publish.

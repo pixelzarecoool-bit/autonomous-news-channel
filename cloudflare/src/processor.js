@@ -72,7 +72,8 @@ export async function processItem(store, tg, env, item) {
     const autoPublish = await store.getSetting('auto_publish', DEFAULTS.autoPublish);
     if (shouldPublishDirectly({ item, autoPublish, channelId })) {
       const channelUsername = await resolveChannelUsername(store, tg, channelId);
-      await publishItem(env, tg, channelId, item, channelUsername);
+      const includeSource = await store.getSetting('show_source', true);
+      await publishItem(env, tg, channelId, item, channelUsername, includeSource);
       item.status = 'published';
       item.publishedAt = new Date().toISOString();
     } else {

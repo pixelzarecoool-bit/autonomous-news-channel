@@ -1,4 +1,4 @@
-import { DEFAULT_SOURCES } from '../../tgcloud/lib/config.js';
+import { mergeSources } from '../../tgcloud/lib/config.js';
 
 export function createStore(env) {
   const DB = env.DB;
@@ -20,8 +20,7 @@ export function createStore(env) {
   }
 
   async function getSources() {
-    const sources = await getSetting('sources', null);
-    return Array.isArray(sources) ? sources : DEFAULT_SOURCES.map((s) => ({ ...s }));
+    return mergeSources(await getSetting('sources', null));
   }
 
   async function setSources(sources) {
