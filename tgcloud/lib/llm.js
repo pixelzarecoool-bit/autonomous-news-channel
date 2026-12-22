@@ -12,6 +12,22 @@ function parseAssistantContent(raw, providerName) {
   return { text, importance };
 }
 
+const discoveredModels = new Map();
+
+async function discoverModel({ fetchFn, provider, def, url }) {
+  const cacheKey = provider.id || provider.provider;
+  if (discoveredModels.has(cacheKey)) return discoveredModels.get(cacheKey);
+  const modelsUrl = url.replace(/\/chat\/completions\/?$/, '/models');
+  const res = await fetchFn(modelsUrl, { method: 'GET', headers: { Authorization: `Bearer ${provider.apiKey}` } });
+  if (!res.ok) throw new Error(`${def.name} model discovery HTTP ${res.status}`);
+  const data = await res.json();
+  const ids = (data?.data || []).map((m) => m.id).filter(Boolean);
+  const preferred = ids.find((id) => /gpt-oss|llama|gemma|qwen/i.test(id)) || ids[0];
+  if (!preferred) throw new Error(`${def.name} returned no models`);
+  discoveredModels.set(cacheKey, preferred);
+  return preferred;
+}
+
 async function callProvider({ fetchFn, provider, item }) {
   const def = PROVIDERS[provider.provider] || PROVIDERS.custom;
   const url = provider.baseUrl || def.url;
@@ -33,7 +49,13 @@ async function callProvider({ fetchFn, provider, item }) {
       max_tokens: 512,
     }),
   });
-  if (!res.ok) throw new Error(`${def.name} HTTP ${res.status}`);
+  if (!res.ok) {
+    if (res.status === 404 && !provider.model) {
+      const discovered = await discoverModel({ fetchFn, provider, def, url });
+      return callProvider({ fetchFn, provider: { ...provider, model: discovered }, item });
+    }
+    throw new Error(`${def.name} HTTP ${res.status}`);
+  }
   const data = await res.json();
   const parsed = parseAssistantContent(data?.choices?.[0]?.message?.content, def.name);
   return { ...parsed, provider: provider.id || provider.provider, model };

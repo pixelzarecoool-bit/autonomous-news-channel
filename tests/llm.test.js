@@ -27,11 +27,11 @@ test('returns AI text and importance on success and sends bearer auth', async ()
   assert.equal(result.text, 'پست تولیدشده');
   assert.equal(result.importance, 'high');
   assert.equal(result.provider, 'k1');
-  assert.equal(result.model, 'llama-3.3-70b-versatile');
+  assert.equal(result.model, 'openai/gpt-oss-120b');
   assert.equal(calls[0].url, 'https://api.groq.com/openai/v1/chat/completions');
   assert.equal(calls[0].opts.headers.Authorization, 'Bearer secret-key');
   const body = JSON.parse(calls[0].opts.body);
-  assert.equal(body.model, 'llama-3.3-70b-versatile');
+  assert.equal(body.model, 'openai/gpt-oss-120b');
   assert.ok(body.messages[0].content.includes('IMPORTANCE: high|low'));
   assert.ok(body.messages[1].content.includes('تیتر تست'));
 });
@@ -106,4 +106,42 @@ test('throws when the post section is empty', async () => {
     generatePost({ fetchFn, providers: [{ id: 'k1', provider: 'groq', apiKey: 'x' }], item }),
     /All LLM providers failed/,
   );
+});
+
+test('discovers a working model and retries when the default model is retired (404)', async () => {
+  const calls = [];
+  let chatCalls = 0;
+  const fetchFn = async (url, opts) => {
+    calls.push({ url, opts });
+    if (url.endsWith('/models')) {
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: 'whisper-large-v3' }, { id: 'openai/gpt-oss-120b' }] }) };
+    }
+    chatCalls += 1;
+    if (chatCalls === 1) return { ok: false, status: 404, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'IMPORTANCE: high\nPOST:\nپست' } }] }) };
+  };
+  const result = await generatePost({
+    fetchFn,
+    providers: [{ id: 'discover-test', provider: 'groq', apiKey: 'x' }],
+    item,
+  });
+  assert.equal(result.text, 'پست');
+  assert.equal(result.model, 'openai/gpt-oss-120b');
+  assert.equal(chatCalls, 2);
+  const retryBody = JSON.parse(calls[calls.length - 1].opts.body);
+  assert.equal(retryBody.model, 'openai/gpt-oss-120b');
+  assert.ok(calls.some((c) => c.url.endsWith('/models')));
+});
+
+test('explicit model 404 falls through without model discovery', async () => {
+  const urls = [];
+  const fetchFn = async (url) => {
+    urls.push(url);
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  await assert.rejects(
+    generatePost({ fetchFn, providers: [{ id: 'explicit-404', provider: 'groq', apiKey: 'x', model: 'old-model' }], item }),
+    /All LLM providers failed/,
+  );
+  assert.ok(!urls.some((u) => u.endsWith('/models')));
 });

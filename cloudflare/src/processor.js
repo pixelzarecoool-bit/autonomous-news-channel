@@ -6,8 +6,8 @@ import { publishItem } from './publisher.js';
 
 function llmProvidersFromEnv(env) {
   const providers = [];
-  if (env.GROQ_API_KEY) providers.push({ id: 'groq', provider: 'groq', apiKey: env.GROQ_API_KEY });
-  if (env.GEMINI_API_KEY) providers.push({ id: 'gemini', provider: 'gemini', apiKey: env.GEMINI_API_KEY });
+  if (env.GROQ_API_KEY) providers.push({ id: 'groq', provider: 'groq', apiKey: env.GROQ_API_KEY, model: env.GROQ_MODEL || null });
+  if (env.GEMINI_API_KEY) providers.push({ id: 'gemini', provider: 'gemini', apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL || null });
   return providers;
 }
 
