@@ -17,14 +17,16 @@ export default async function (input, ctx) {
     return;
   }
   try {
-    const { text } = await generatePost({
+    const { text, importance } = await generatePost({
       fetchFn: fetch,
       providers,
       item: { title: item.title, content: item.content, url: item.url, sourceName: item.raw?.sourceName },
     });
     const channelId = await getSetting('channel_id', null);
     const autoPublish = await getSetting('auto_publish', DEFAULTS.autoPublish);
-    if (autoPublish && channelId !== null) {
+    const isForward = item.sourceId === 'forward';
+    const publishDirectly = autoPublish && channelId !== null && !isForward && importance === 'high';
+    if (publishDirectly) {
       await publishItem({ ...item, post: text }, { channelId });
       await db.update(items)
         .set({ post: text, status: 'published', publishedAt: new Date(), error: null })
@@ -35,7 +37,8 @@ export default async function (input, ctx) {
         .set({ post: text, status: 'draft', error: null })
         .where(eq(items.id, item.id))
         .run();
-      await notifyAdmins(`📝 پیش‌نویس جدید #${item.id}\n\n${text}`, approvalKeyboard(item.id));
+      const reason = isForward ? 'فوروارد شما' : `اهمیت: ${importance === 'high' ? 'زیاد' : 'کم'}`;
+      await notifyAdmins(`📝 پیش‌نویس جدید #${item.id} (${reason})\n\n${text}`, approvalKeyboard(item.id));
     }
   } catch (e) {
     const retries = item.retries + 1;

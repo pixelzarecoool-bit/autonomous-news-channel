@@ -56,6 +56,8 @@ function parseItem(block, isAtom) {
     if (!link && block.includes('<link')) link = firstAttr(block, 'link', 'href');
   }
   const rawContent = tag(block, 'content:encoded') || tag(block, 'content') || tag(block, 'description') || tag(block, 'summary');
+  const imageMatch = rawContent.match(/<img[^>]+src=["']([^"']+)["']/i);
+  const image = imageMatch ? decodeEntities(imageMatch[1]) : '';
   const guid = tag(block, 'guid') || tag(block, 'id');
   const published = tag(block, 'pubDate') || tag(block, 'published') || tag(block, 'updated') || tag(block, 'date');
   return {
@@ -63,6 +65,7 @@ function parseItem(block, isAtom) {
     link,
     guid,
     published,
+    image,
     content: stripHtml(rawContent).slice(0, 3000),
   };
 }

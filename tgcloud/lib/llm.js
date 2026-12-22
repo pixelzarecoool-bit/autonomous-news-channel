@@ -1,6 +1,17 @@
 import { PROVIDERS } from './config.js';
 import { buildPrompt, SYSTEM_PROMPT } from './format.js';
 
+function parseAssistantContent(raw, providerName) {
+  const content = String(raw || '').trim();
+  if (!content) throw new Error(`${providerName} returned empty content`);
+  const importanceMatch = content.match(/IMPORTANCE:\s*(high|low)/i);
+  const importance = importanceMatch ? importanceMatch[1].toLowerCase() : 'low';
+  const postMatch = content.match(/POST:\s*([\s\S]*)$/i);
+  const text = (postMatch ? postMatch[1] : content).trim();
+  if (!text) throw new Error(`${providerName} returned empty post`);
+  return { text, importance };
+}
+
 async function callProvider({ fetchFn, provider, item }) {
   const def = PROVIDERS[provider.provider] || PROVIDERS.custom;
   const url = provider.baseUrl || def.url;
@@ -24,9 +35,8 @@ async function callProvider({ fetchFn, provider, item }) {
   });
   if (!res.ok) throw new Error(`${def.name} HTTP ${res.status}`);
   const data = await res.json();
-  const text = data?.choices?.[0]?.message?.content;
-  if (!text || !String(text).trim()) throw new Error(`${def.name} returned empty content`);
-  return { text: String(text).trim(), provider: provider.id || provider.provider, model };
+  const parsed = parseAssistantContent(data?.choices?.[0]?.message?.content, def.name);
+  return { ...parsed, provider: provider.id || provider.provider, model };
 }
 
 export async function generatePost({ fetchFn, providers, item }) {

@@ -21,6 +21,17 @@ export const PROVIDERS = {
   },
 };
 
+export const DEFAULT_SOURCES = [
+  { id: 'bbc-persian', type: 'rss', url: 'http://www.bbc.co.uk/persian/index.xml', name: 'BBC Persian', active: true },
+  { id: 'isna', type: 'rss', url: 'https://www.isna.ir/rss', name: 'ISNA (ایسنا)', active: true },
+  { id: 'hamshahri', type: 'rss', url: 'https://www.hamshahrionline.ir/rss', name: 'Hamshahri Online (همشهری)', active: true },
+  { id: 'tabnak', type: 'rss', url: 'https://www.tabnak.ir/fa/rss/allnews', name: 'Tabnak (تابناک)', active: true },
+  { id: 'zoomit', type: 'rss', url: 'https://www.zoomit.ir/rss/', name: 'Zoomit (زومیت)', active: true },
+  { id: 'aljazeera', type: 'rss', url: 'https://www.aljazeera.com/xml/rss/all.xml', name: 'Al Jazeera', active: true },
+  { id: 'bbc-world', type: 'rss', url: 'http://feeds.bbci.co.uk/news/rss.xml', name: 'BBC World', active: true },
+  { id: 'middle-east-eye', type: 'rss', url: 'https://www.middleeasteye.net/rss', name: 'Middle East Eye', active: true },
+];
+
 export const DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,
