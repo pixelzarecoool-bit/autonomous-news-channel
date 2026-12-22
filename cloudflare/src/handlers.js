@@ -1,4 +1,5 @@
 import { hashText } from '../../tgcloud/lib/rss.js';
+import { classifyForward } from '../../tgcloud/lib/forward.js';
 import { approvalKeyboard } from '../../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
@@ -75,24 +76,21 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
   }
 
   const origin = message.forward_origin;
-  if (origin?.type === 'channel' && origin.chat?.id && admin) {
-    const channelId = await store.getSetting('channel_id', null);
-    if (channelId === null) {
-      await setChannel(store, tg, origin.chat.id);
-      await reply(tg, message.chat.id, `✅ Destination channel set: ${origin.chat.id}`);
-    } else if (channelId === origin.chat.id) {
-      await reply(tg, message.chat.id, `This channel is already set: ${channelId}`);
-    } else {
-      await reply(tg, message.chat.id, `Current channel: ${channelId}\nTo change: /setchannel ${origin.chat.id}`);
-    }
-    return;
-  }
-
   if (origin) {
+    const channelId = await store.getSetting('channel_id', null);
+    const kind = classifyForward({ origin, channelId });
+    if (kind === 'setup') {
+      await setChannel(store, tg, origin.chat.id);
+      return reply(tg, message.chat.id, `✅ Destination channel set: ${origin.chat.id}`);
+    }
+    if (kind === 'info') {
+      return reply(tg, message.chat.id, `This channel is already set: ${channelId}`);
+    }
     const text = message.text || message.caption || '';
     const hasPhoto = Array.isArray(message.photo) && message.photo.length > 0;
+    const hasVideo = Boolean(message.video?.file_id);
     if (!text.trim()) {
-      return reply(tg, message.chat.id, hasPhoto ? 'Please forward the photo together with its caption or news text.' : 'Please forward text posts.');
+      return reply(tg, message.chat.id, hasPhoto || hasVideo ? 'Please forward the media together with its caption or news text.' : 'Please forward text posts.');
     }
     const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? 'unknown'}:${origin.message_id ?? message.message_id}`;
     const guid = `fwd:${hashText(originKey)}`;
@@ -106,6 +104,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       content: text.slice(0, 3000),
       imageUrl: null,
       photoFileId: hasPhoto ? message.photo[message.photo.length - 1].file_id : null,
+      videoFileId: hasVideo ? message.video.file_id : null,
       status: 'new',
       retries: 0,
       createdAt: new Date().toISOString(),

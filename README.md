@@ -15,7 +15,8 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 - AI rewrites each story in fluent Persian and rates **importance** against the Iran Line beat
 - **Auto-publishes** high-importance beat-matching news; everything else goes to **`/queue`** with approve/reject buttons
 - Post format: 1–3 inline emojis/flags, HTML `<b>` headline (renders in Telegram), brief friendly Persian, minimal `منبع: <label>` text (**no source links or buttons**), `@IranLineNews` signature, and **photos** when images are found in the feed or via `og:image`
-- Strict **admin-only** access; slash command menu; RTL-safe Persian/English text
+- Strict **admin-only** access; slash command menu; RTL-safe Persian/English text (bot interactions in English, posts in Persian)
+- Telegram-only sources via **forwarding** (text, photos and videos; permanent cooperative channel ingestion via `channel_post` is planned), or **RSS mirrors** via `/addsource`
 - Sources carry **priorities**: international/Middle East outlets higher, state Iranian outlets lower, tech never auto-publishes
 
 ## Documentation

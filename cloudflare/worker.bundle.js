@@ -217,6 +217,16 @@ function itemGuid(item, sourceId) {
   return `${sourceId}:${hashText(item.title)}`;
 }
 
+// tgcloud/lib/forward.js
+function classifyForward({ origin, channelId }) {
+  if (!origin) return null;
+  if (origin.type === "channel" && origin.chat?.id) {
+    if (channelId === null) return "setup";
+    if (channelId === origin.chat.id) return "info";
+  }
+  return "news";
+}
+
 // tgcloud/lib/text.js
 var LRI = "\u2066";
 var PDI = "\u2069";
@@ -321,6 +331,17 @@ async function sendPhoto(env, chatId, bytes, caption) {
   if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
   return data.result;
 }
+async function sendVideo(env, chatId, bytes, caption) {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("video", new Blob([bytes], { type: "video/mp4" }), "video.mp4");
+  form.append("caption", caption.slice(0, 1e3));
+  form.append("parse_mode", "HTML");
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendVideo`, { method: "POST", body: form });
+  const data = await res.json();
+  if (!data.ok) throw new Error(`sendVideo: ${data.description}`);
+  return data.result;
+}
 async function publishItem(env, tg, channelId, item, channelUsername, includeSource = true) {
   const text = buildPostText({
     post: item.post,
@@ -329,6 +350,14 @@ async function publishItem(env, tg, channelId, item, channelUsername, includeSou
     channelUsername,
     includeSource
   });
+  if (item.videoFileId) {
+    try {
+      const bytes = await telegramFileBytes(env, item.videoFileId);
+      return await sendVideo(env, channelId, bytes, text);
+    } catch (e) {
+      console.warn("video publish failed, falling back to text only", { error: e.message });
+    }
+  }
   if (item.photoFileId || item.imageUrl) {
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
@@ -626,24 +655,21 @@ New: ${count("new")} | Drafts: ${count("draft")} | Published: ${count("published
 Last scan: ${last ? `${last.time} \u2014 new: ${last.inserted}, errors: ${last.errors.length}` : "not run yet"}`);
   }
   const origin = message.forward_origin;
-  if (origin?.type === "channel" && origin.chat?.id && admin) {
-    const channelId = await store.getSetting("channel_id", null);
-    if (channelId === null) {
-      await setChannel(store, tg, origin.chat.id);
-      await reply(tg, message.chat.id, `\u2705 Destination channel set: ${origin.chat.id}`);
-    } else if (channelId === origin.chat.id) {
-      await reply(tg, message.chat.id, `This channel is already set: ${channelId}`);
-    } else {
-      await reply(tg, message.chat.id, `Current channel: ${channelId}
-To change: /setchannel ${origin.chat.id}`);
-    }
-    return;
-  }
   if (origin) {
+    const channelId = await store.getSetting("channel_id", null);
+    const kind = classifyForward({ origin, channelId });
+    if (kind === "setup") {
+      await setChannel(store, tg, origin.chat.id);
+      return reply(tg, message.chat.id, `\u2705 Destination channel set: ${origin.chat.id}`);
+    }
+    if (kind === "info") {
+      return reply(tg, message.chat.id, `This channel is already set: ${channelId}`);
+    }
     const text2 = message.text || message.caption || "";
     const hasPhoto = Array.isArray(message.photo) && message.photo.length > 0;
+    const hasVideo = Boolean(message.video?.file_id);
     if (!text2.trim()) {
-      return reply(tg, message.chat.id, hasPhoto ? "Please forward the photo together with its caption or news text." : "Please forward text posts.");
+      return reply(tg, message.chat.id, hasPhoto || hasVideo ? "Please forward the media together with its caption or news text." : "Please forward text posts.");
     }
     const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? "unknown"}:${origin.message_id ?? message.message_id}`;
     const guid = `fwd:${hashText(originKey)}`;
@@ -657,6 +683,7 @@ To change: /setchannel ${origin.chat.id}`);
       content: text2.slice(0, 3e3),
       imageUrl: null,
       photoFileId: hasPhoto ? message.photo[message.photo.length - 1].file_id : null,
+      videoFileId: hasVideo ? message.video.file_id : null,
       status: "new",
       retries: 0,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
