@@ -182,6 +182,14 @@ function itemGuid(item, sourceId) {
   return `${sourceId}:${hashText(item.title)}`;
 }
 
+// tgcloud/lib/text.js
+var LRI = "\u2066";
+var PDI = "\u2069";
+function directionSafe(text) {
+  if (typeof text !== "string" || text.length === 0) return text;
+  return text.replace(/[A-Za-z0-9][A-Za-z0-9@._:+\-/%#]*/g, (match) => `${LRI}${match}${PDI}`);
+}
+
 // tgcloud/lib/format.js
 var SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for a Telegram news channel.
 Rules:
@@ -189,6 +197,7 @@ Rules:
 - Start with a catchy but accurate headline in bold (use **text**).
 - Then write a short lead of 2-4 sentences summarizing the news.
 - Preserve all facts: names, numbers, dates, places. Never invent facts.
+- Keep proper nouns, brand names and technical terms in their original language when needed.
 - Do not add commentary or opinions.
 - Do not include any source link in your answer; the bot adds it separately.
 - First decide IMPORTANCE: "high" only for major news with broad audience interest (war, politics, economy, big international events, major Iran news). "low" for routine, local, minor or already-widely-covered items.
@@ -211,9 +220,9 @@ function buildPostText({ post, title, url, sourceName }) {
   const sourceLine = sourceName ? `\u{1F4F0} \u0645\u0646\u0628\u0639: ${sourceName}` : "\u{1F4F0} \u0645\u0646\u0628\u0639";
   const linkLine = url ? `
 \u{1F517} ${url}` : "";
-  return `${body}
+  return directionSafe(`${body}
 
-${sourceLine}${linkLine}`;
+${sourceLine}${linkLine}`);
 }
 function postKeyboard(url) {
   if (!url) return void 0;
@@ -358,7 +367,7 @@ async function notifyAdmins(store, tg, text, replyMarkup) {
   const adminIds = await store.getSetting("admin_ids", []);
   for (const id of adminIds) {
     try {
-      await tg("sendMessage", { chat_id: id, text, reply_markup: replyMarkup });
+      await tg("sendMessage", { chat_id: id, text: directionSafe(text), reply_markup: replyMarkup });
     } catch (e) {
       console.warn("notifyAdmins failed", { chatId: id, error: e.message });
     }
@@ -462,7 +471,7 @@ var HELP = `\u{1F5DE} \u0627\u06CC\u0631\u0627\u0646 \u0644\u0627\u06CC\u0646 | 
 
 \u06A9\u0644\u06CC\u062F\u0647\u0627\u06CC API \u0641\u0642\u0637 \u0627\u0632 \u0637\u0631\u06CC\u0642 Cloudflare Secrets \u062A\u0646\u0638\u06CC\u0645 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.`;
 async function reply(tg, chatId, text, extra = {}) {
-  return tg("sendMessage", { chat_id: chatId, text, ...extra });
+  return tg("sendMessage", { chat_id: chatId, text: directionSafe(text), ...extra });
 }
 async function handleMessage(store, tg, env, message) {
   const text = message.text || "";
@@ -471,6 +480,13 @@ async function handleMessage(store, tg, env, message) {
   const fromId = message.from?.id;
   const adminIds = await store.getSetting("admin_ids", []);
   const admin = fromId != null && adminIds.includes(fromId);
+  const isBootstrap = command === "/setup" && adminIds.length === 0;
+  if (!admin && !isBootstrap) {
+    if (command === "/start" || command === "/help") {
+      return reply(tg, message.chat.id, "\u{1F512} \u0627\u06CC\u0646 \u0631\u0628\u0627\u062A \u062E\u0635\u0648\u0635\u06CC \u0627\u0633\u062A / This bot is private.\n\u0641\u0642\u0637 \u0645\u062F\u06CC\u0631 \u06A9\u0627\u0646\u0627\u0644 \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0627\u0632 \u0622\u0646 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646\u062F.");
+    }
+    return reply(tg, message.chat.id, "\u26D4 \u062F\u0633\u062A\u0631\u0633\u06CC \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A. \u0627\u06CC\u0646 \u0631\u0628\u0627\u062A \u0641\u0642\u0637 \u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631 \u06A9\u0627\u0646\u0627\u0644 \u0627\u0633\u062A. / Access denied \u2014 admin only.");
+  }
   if (command === "/start" || command === "/help") return reply(tg, message.chat.id, HELP);
   if (command === "/setup") {
     if (adminIds.length === 0) {
@@ -632,6 +648,19 @@ async function handleCallback(store, tg, env, query) {
 }
 
 // cloudflare/src/worker.js
+var COMMANDS = [
+  { command: "start", description: "\u0634\u0631\u0648\u0639 / Start" },
+  { command: "help", description: "\u0631\u0627\u0647\u0646\u0645\u0627 / Help" },
+  { command: "setup", description: "\u0631\u0627\u0647\u200C\u0627\u0646\u062F\u0627\u0632\u06CC \u0627\u0648\u0644\u06CC\u0647 / Bootstrap admin" },
+  { command: "setchannel", description: "\u062A\u0646\u0638\u06CC\u0645 \u06A9\u0627\u0646\u0627\u0644 / Set channel" },
+  { command: "addsource", description: "\u0627\u0641\u0632\u0648\u062F\u0646 \u0645\u0646\u0628\u0639 RSS / Add RSS source" },
+  { command: "sourcelist", description: "\u0644\u06CC\u0633\u062A \u0645\u0646\u0627\u0628\u0639 / List sources" },
+  { command: "deletesource", description: "\u062D\u0630\u0641 \u0645\u0646\u0628\u0639 / Delete source" },
+  { command: "autopublish", description: "\u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631 / Auto-publish" },
+  { command: "scan", description: "\u0627\u0633\u06A9\u0646 \u0641\u0648\u0631\u06CC / Scan now" },
+  { command: "queue", description: "\u0628\u0631\u0631\u0633\u06CC \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633\u200C\u0647\u0627 / Review queue" },
+  { command: "status", description: "\u0648\u0636\u0639\u06CC\u062A \u0631\u0628\u0627\u062A / Bot status" }
+];
 var worker_default = {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -658,6 +687,7 @@ var worker_default = {
       }
       const { tg } = createTelegram(env);
       const result = await tg("setWebhook", { url: `${url.origin}/` });
+      await tg("setMyCommands", { commands: COMMANDS });
       return Response.json({ ok: true, result });
     }
     return new Response("not found", { status: 404 });

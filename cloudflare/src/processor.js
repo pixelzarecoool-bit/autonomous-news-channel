@@ -1,6 +1,7 @@
 import { parseFeed, itemGuid } from '../../tgcloud/lib/rss.js';
 import { generatePost } from '../../tgcloud/lib/llm.js';
 import { approvalKeyboard } from '../../tgcloud/lib/format.js';
+import { directionSafe } from '../../tgcloud/lib/text.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
 import { publishItem } from './publisher.js';
 
@@ -15,7 +16,7 @@ async function notifyAdmins(store, tg, text, replyMarkup) {
   const adminIds = await store.getSetting('admin_ids', []);
   for (const id of adminIds) {
     try {
-      await tg('sendMessage', { chat_id: id, text, reply_markup: replyMarkup });
+      await tg('sendMessage', { chat_id: id, text: directionSafe(text), reply_markup: replyMarkup });
     } catch (e) {
       console.warn('notifyAdmins failed', { chatId: id, error: e.message });
     }

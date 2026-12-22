@@ -3,6 +3,20 @@ import { createTelegram } from './telegram.js';
 import { handleMessage, handleCallback } from './handlers.js';
 import { scan } from './processor.js';
 
+const COMMANDS = [
+  { command: 'start', description: 'شروع / Start' },
+  { command: 'help', description: 'راهنما / Help' },
+  { command: 'setup', description: 'راه‌اندازی اولیه / Bootstrap admin' },
+  { command: 'setchannel', description: 'تنظیم کانال / Set channel' },
+  { command: 'addsource', description: 'افزودن منبع RSS / Add RSS source' },
+  { command: 'sourcelist', description: 'لیست منابع / List sources' },
+  { command: 'deletesource', description: 'حذف منبع / Delete source' },
+  { command: 'autopublish', description: 'انتشار خودکار / Auto-publish' },
+  { command: 'scan', description: 'اسکن فوری / Scan now' },
+  { command: 'queue', description: 'بررسی پیش‌نویس‌ها / Review queue' },
+  { command: 'status', description: 'وضعیت ربات / Bot status' },
+];
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -31,6 +45,7 @@ export default {
       }
       const { tg } = createTelegram(env);
       const result = await tg('setWebhook', { url: `${url.origin}/` });
+      await tg('setMyCommands', { commands: COMMANDS });
       return Response.json({ ok: true, result });
     }
 
