@@ -1,7 +1,8 @@
 import { DEFAULT_SOURCES } from '../../tgcloud/lib/config.js';
 
 export function createStore(env) {
-  const DB = env.DB;
+  const DB = env.DB || env.DB_BINDING;
+  if (!DB) throw new Error('D1 binding missing: expected env.DB or env.DB_BINDING');
 
   async function getSetting(key, fallback = null) {
     const row = await DB.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();

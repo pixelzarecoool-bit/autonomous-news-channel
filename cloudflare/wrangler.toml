@@ -6,9 +6,9 @@ compatibility_date = "2026-12-01"
 enabled = true
 
 [[d1_databases]]
-binding = "DB"
+binding = "DB_BINDING"
 database_name = "iranline-news"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "c64913f4-b9ef-4543-a290-ad53220808fa"
 
 [triggers]
 crons = ["*/30 * * * *"]
