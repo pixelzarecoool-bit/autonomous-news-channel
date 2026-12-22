@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPrompt, buildPostText, postKeyboard, approvalKeyboard, SYSTEM_PROMPT } from '../tgcloud/lib/format.js';
+import { buildPrompt, buildPostText, approvalKeyboard, SYSTEM_PROMPT } from '../tgcloud/lib/format.js';
 import { maskKey, PROVIDERS, DEFAULT_SOURCES } from '../tgcloud/lib/config.js';
 
 test('buildPrompt embeds title, content and source', () => {
@@ -11,9 +11,9 @@ test('buildPrompt embeds title, content and source', () => {
   assert.ok(prompt.includes('Src'));
 });
 
-test('buildPostText adds channel signature and omits raw source link', () => {
-  const text = buildPostText({ post: 'متن تولیدشده', title: 'T', channelUsername: '@IranLineNews' });
-  assert.ok(text.includes('متن تولیدشده'));
+test('buildPostText adds source label and channel signature without links', () => {
+  const text = buildPostText({ post: 'متن تولیدشده', title: 'T', sourceLabel: 'بی بی سی', channelUsername: '@IranLineNews' });
+  assert.ok(text.includes('منبع: بی بی سی'));
   assert.ok(text.includes('IranLineNews'));
   assert.ok(!text.includes('http'));
 });
@@ -23,11 +23,6 @@ test('buildPostText falls back to title without post', () => {
   assert.ok(text.includes('Original'));
   assert.ok(text.includes('title'));
   assert.ok(!text.includes('undefined'));
-});
-
-test('postKeyboard omits markup without url', () => {
-  assert.equal(postKeyboard(null), undefined);
-  assert.equal(postKeyboard('https://x.test/1').inline_keyboard[0][0].url, 'https://x.test/1');
 });
 
 test('approvalKeyboard carries approve/reject callbacks', () => {

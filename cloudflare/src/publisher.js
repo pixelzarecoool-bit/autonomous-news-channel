@@ -1,4 +1,4 @@
-import { buildPostText, postKeyboard } from '../../tgcloud/lib/format.js';
+import { buildPostText } from '../../tgcloud/lib/format.js';
 
 async function fetchBytes(url) {
   const res = await fetch(url);
@@ -20,13 +20,12 @@ async function telegramFileBytes(env, fileId) {
   return new Uint8Array(await res.arrayBuffer());
 }
 
-async function sendPhoto(env, chatId, bytes, caption, replyMarkup) {
+async function sendPhoto(env, chatId, bytes, caption) {
   const form = new FormData();
   form.append('chat_id', String(chatId));
   form.append('photo', new Blob([bytes], { type: 'image/jpeg' }), 'photo.jpg');
   form.append('caption', caption.slice(0, 1000));
   form.append('parse_mode', 'HTML');
-  if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
   const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: 'POST', body: form });
   const data = await res.json();
   if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
@@ -34,15 +33,19 @@ async function sendPhoto(env, chatId, bytes, caption, replyMarkup) {
 }
 
 export async function publishItem(env, tg, channelId, item, channelUsername) {
-  const text = buildPostText({ post: item.post, title: item.title, channelUsername });
-  const replyMarkup = postKeyboard(item.url);
+  const text = buildPostText({
+    post: item.post,
+    title: item.title,
+    sourceLabel: item.sourceLabel || item.sourceName,
+    channelUsername,
+  });
   if (item.photoFileId || item.imageUrl) {
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
-      return await sendPhoto(env, channelId, bytes, text, replyMarkup);
+      return await sendPhoto(env, channelId, bytes, text);
     } catch (e) {
       console.warn('photo publish failed, falling back to text only', { error: e.message });
     }
   }
-  return tg('sendMessage', { chat_id: channelId, text, reply_markup: replyMarkup });
+  return tg('sendMessage', { chat_id: channelId, text });
 }

@@ -2,6 +2,7 @@ const LRI = '\u2066';
 const PDI = '\u2069';
 const SKIP_RE = /(<[^>]+>|&[a-zA-Z][a-zA-Z0-9]*;)/g;
 const LATIN_RE = /[A-Za-z0-9][A-Za-z0-9@._:+\-/%#]*/g;
+const EMOJI_ONLY_RE = /^[\p{Extended_Pictographic}\p{Regional_Indicator}\uFE0F\u200D\s]+$/u;
 
 export function directionSafe(text) {
   if (typeof text !== 'string' || text.length === 0) return text;
@@ -19,4 +20,13 @@ export function sanitizeHtml(text) {
     .replace(/>/g, '&gt;')
     .replace(/&lt;b&gt;/g, '<b>')
     .replace(/&lt;\/b&gt;/g, '</b>');
+}
+
+export function normalizePost(text) {
+  if (typeof text !== 'string' || text.length === 0) return text;
+  const lines = text.split('\n');
+  if (lines.length > 1 && EMOJI_ONLY_RE.test(lines[0])) {
+    return `${lines[0].trim()} ${lines.slice(1).join('\n')}`;
+  }
+  return text;
 }

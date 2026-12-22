@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { directionSafe, sanitizeHtml } from '../tgcloud/lib/text.js';
+import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { buildPostText } from '../tgcloud/lib/format.js';
 
 const LRI = '\u2066';
@@ -29,10 +29,21 @@ test('directionSafe handles empty and non-string input', () => {
 });
 
 test('buildPostText returns direction-safe output with channel signature', () => {
-  const text = buildPostText({ post: 'تیتر خبر با Groq', title: 'T', channelUsername: '@IranLineNews' });
+  const text = buildPostText({ post: 'تیتر خبر با Groq', title: 'T', sourceLabel: 'بی بی سی', channelUsername: '@IranLineNews' });
   assert.ok(text.includes(`${LRI}Groq${PDI}`));
+  assert.ok(text.includes('منبع:'));
   assert.ok(text.includes('IranLineNews'));
   assert.ok(!text.includes('http'));
+});
+
+test('normalizePost merges an emoji-only first line into the headline', () => {
+  const out = normalizePost('🇺🇸💥🇮🇷\n<b>تیتر خبر</b>\nمتن خبر');
+  assert.ok(out.startsWith('🇺🇸💥🇮🇷 <b>تیتر خبر</b>'));
+});
+
+test('normalizePost leaves normal posts unchanged', () => {
+  assert.equal(normalizePost('سلام\nدنیا'), 'سلام\nدنیا');
+  assert.equal(normalizePost(''), '');
 });
 
 test('sanitizeHtml escapes stray html but keeps b tags', () => {
