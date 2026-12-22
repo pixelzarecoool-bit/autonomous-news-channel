@@ -3,7 +3,7 @@ var PROVIDERS = {
   groq: {
     name: "Groq",
     url: "https://api.groq.com/openai/v1/chat/completions",
-    defaultModel: "llama-3.3-70b-versatile"
+    defaultModel: "openai/gpt-oss-120b"
   },
   gemini: {
     name: "Google Gemini",
@@ -285,6 +285,20 @@ function parseAssistantContent(raw, providerName) {
   if (!text) throw new Error(`${providerName} returned empty post`);
   return { text, importance };
 }
+var discoveredModels = /* @__PURE__ */ new Map();
+async function discoverModel({ fetchFn, provider, def, url }) {
+  const cacheKey = provider.id || provider.provider;
+  if (discoveredModels.has(cacheKey)) return discoveredModels.get(cacheKey);
+  const modelsUrl = url.replace(/\/chat\/completions\/?$/, "/models");
+  const res = await fetchFn(modelsUrl, { method: "GET", headers: { Authorization: `Bearer ${provider.apiKey}` } });
+  if (!res.ok) throw new Error(`${def.name} model discovery HTTP ${res.status}`);
+  const data = await res.json();
+  const ids = (data?.data || []).map((m) => m.id).filter(Boolean);
+  const preferred = ids.find((id) => /gpt-oss|llama|gemma|qwen/i.test(id)) || ids[0];
+  if (!preferred) throw new Error(`${def.name} returned no models`);
+  discoveredModels.set(cacheKey, preferred);
+  return preferred;
+}
 async function callProvider({ fetchFn, provider, item }) {
   const def = PROVIDERS[provider.provider] || PROVIDERS.custom;
   const url = provider.baseUrl || def.url;
@@ -306,7 +320,13 @@ async function callProvider({ fetchFn, provider, item }) {
       max_tokens: 512
     })
   });
-  if (!res.ok) throw new Error(`${def.name} HTTP ${res.status}`);
+  if (!res.ok) {
+    if (res.status === 404 && !provider.model) {
+      const discovered = await discoverModel({ fetchFn, provider, def, url });
+      return callProvider({ fetchFn, provider: { ...provider, model: discovered }, item });
+    }
+    throw new Error(`${def.name} HTTP ${res.status}`);
+  }
   const data = await res.json();
   const parsed = parseAssistantContent(data?.choices?.[0]?.message?.content, def.name);
   return { ...parsed, provider: provider.id || provider.provider, model };
@@ -330,8 +350,8 @@ async function generatePost({ fetchFn, providers, item }) {
 // cloudflare/src/processor.js
 function llmProvidersFromEnv(env) {
   const providers = [];
-  if (env.GROQ_API_KEY) providers.push({ id: "groq", provider: "groq", apiKey: env.GROQ_API_KEY });
-  if (env.GEMINI_API_KEY) providers.push({ id: "gemini", provider: "gemini", apiKey: env.GEMINI_API_KEY });
+  if (env.GROQ_API_KEY) providers.push({ id: "groq", provider: "groq", apiKey: env.GROQ_API_KEY, model: env.GROQ_MODEL || null });
+  if (env.GEMINI_API_KEY) providers.push({ id: "gemini", provider: "gemini", apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL || null });
   return providers;
 }
 async function notifyAdmins(store, tg, text, replyMarkup) {

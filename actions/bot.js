@@ -66,8 +66,8 @@ async function tg(method, params = {}) {
 
 function llmProvidersFromEnv() {
   const providers = [];
-  if (process.env.GROQ_API_KEY) providers.push({ id: 'groq', provider: 'groq', apiKey: process.env.GROQ_API_KEY });
-  if (process.env.GEMINI_API_KEY) providers.push({ id: 'gemini', provider: 'gemini', apiKey: process.env.GEMINI_API_KEY });
+  if (process.env.GROQ_API_KEY) providers.push({ id: 'groq', provider: 'groq', apiKey: process.env.GROQ_API_KEY, model: process.env.GROQ_MODEL || null });
+  if (process.env.GEMINI_API_KEY) providers.push({ id: 'gemini', provider: 'gemini', apiKey: process.env.GEMINI_API_KEY, model: process.env.GEMINI_MODEL || null });
   return providers;
 }
 
