@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseFeed, itemGuid, hashText } from '../tgcloud/lib/rss.js';
+import { parseFeed, itemGuid, hashText, cleanUrl } from '../tgcloud/lib/rss.js';
 import { buildPostText, postKeyboard, approvalKeyboard } from '../tgcloud/lib/format.js';
-import { directionSafe } from '../tgcloud/lib/text.js';
+import { directionSafe, sanitizeHtml } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
 import { DEFAULT_SOURCES, DEFAULTS } from '../tgcloud/lib/config.js';
 
@@ -31,6 +31,7 @@ function defaultState() {
   return {
     adminIds: [],
     channelId: null,
+    channelUsername: null,
     autoPublish: false,
     sources: DEFAULT_SOURCES.map((s) => ({ ...s })),
     updateOffset: 0,
@@ -55,6 +56,9 @@ export function saveState(state, statePath = STATE_PATH) {
 async function tg(method, params = {}) {
   if (DRY_RUN) return { dryRun: true };
   if (!TOKEN) throw new Error('TELEGRAM_BOT_TOKEN is not set');
+  if ((method === 'sendMessage' || method === 'sendPhoto') && !params.parse_mode) {
+    params = { ...params, parse_mode: 'HTML' };
+  }
   const res = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -75,7 +79,7 @@ function llmProvidersFromEnv() {
 async function notifyAdmins(state, text, replyMarkup) {
   for (const id of state.adminIds) {
     try {
-      await tg('sendMessage', { chat_id: id, text: directionSafe(text), reply_markup: replyMarkup });
+      await tg('sendMessage', { chat_id: id, text: directionSafe(sanitizeHtml(text)), reply_markup: replyMarkup });
     } catch (e) {
       console.warn('notifyAdmins failed', { chatId: id, error: e.message });
     }
@@ -100,6 +104,7 @@ async function sendPhoto(chatId, bytes, caption, replyMarkup) {
   form.append('chat_id', String(chatId));
   form.append('photo', new Blob([bytes], { type: 'image/jpeg' }), 'photo.jpg');
   form.append('caption', caption.slice(0, 1000));
+  form.append('parse_mode', 'HTML');
   if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
   const res = await fetch(`https://api.telegram.org/bot${TOKEN}/sendPhoto`, { method: 'POST', body: form });
   const data = await res.json();
@@ -108,7 +113,7 @@ async function sendPhoto(chatId, bytes, caption, replyMarkup) {
 }
 
 async function publishItem(state, item) {
-  const text = buildPostText({ post: item.post, title: item.title, url: item.url, sourceName: item.sourceName });
+  const text = buildPostText({ post: item.post, title: item.title, channelUsername: state.channelUsername });
   const replyMarkup = postKeyboard(item.url);
   if (item.photoFileId || item.imageUrl) {
     try {
@@ -178,7 +183,7 @@ async function scan(state) {
           sourceId: source.id,
           sourceName: source.name,
           title: (item.title || '(untitled)').slice(0, 500),
-          url: item.link || null,
+          url: cleanUrl(item.link),
           content: item.content || '',
           imageUrl: item.image || null,
           status: 'new',
@@ -205,7 +210,7 @@ async function scan(state) {
 }
 
 async function reply(chatId, text, extra = {}) {
-  return tg('sendMessage', { chat_id: chatId, text: directionSafe(text), ...extra });
+  return tg('sendMessage', { chat_id: chatId, text: directionSafe(sanitizeHtml(text)), ...extra });
 }
 
 function isAdmin(state, tgId) {
@@ -259,6 +264,12 @@ async function handleMessage(state, message) {
   if (origin?.type === 'channel' && origin.chat?.id && admin) {
     if (state.channelId === null) {
       state.channelId = origin.chat.id;
+      try {
+        const chat = await tg('getChat', { chat_id: state.channelId });
+        state.channelUsername = chat.username ? `@${chat.username}` : null;
+      } catch (e) {
+        console.warn('getChat failed', { error: e.message });
+      }
       await reply(message.chat.id, `✅ کانال مقصد تنظیم شد: ${state.channelId}`);
     } else if (state.channelId === origin.chat.id) {
       await reply(message.chat.id, `این کانال همین حالا تنظیم شده است: ${state.channelId}`);
@@ -296,7 +307,7 @@ async function handleMessage(state, message) {
     return reply(message.chat.id, '📥 دریافت شد و پردازش شد. نتیجه در /queue یا کانال می‌آید.');
   }
 
-  const adminCommands = ['/setchannel', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(message.chat.id, '⛔ این دستور فقط برای مدیر ربات است.');
     switch (command) {
@@ -304,7 +315,18 @@ async function handleMessage(state, message) {
         const id = Number(args[0]);
         if (!Number.isInteger(id)) return reply(message.chat.id, 'کاربرد: /setchannel <chat_id>');
         state.channelId = id;
+        try {
+          const chat = await tg('getChat', { chat_id: id });
+          state.channelUsername = chat.username ? `@${chat.username}` : null;
+        } catch (e) {
+          console.warn('getChat failed', { error: e.message });
+        }
         return reply(message.chat.id, `✅ کانال مقصد تنظیم شد: ${id}`);
+      }
+      case '/setusername': {
+        const username = args[0] ? (args[0].startsWith('@') ? args[0] : `@${args[0]}`) : null;
+        state.channelUsername = username;
+        return reply(message.chat.id, username ? `✅ امضای کانال تنظیم شد: ${username}` : '✅ امضای کانال پاک شد.');
       }
       case '/addsource': {
         const url = args[0];

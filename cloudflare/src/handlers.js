@@ -1,6 +1,6 @@
 import { hashText } from '../../tgcloud/lib/rss.js';
 import { approvalKeyboard } from '../../tgcloud/lib/format.js';
-import { directionSafe } from '../../tgcloud/lib/text.js';
+import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
 import { processItem, scan } from './processor.js';
 
@@ -21,7 +21,17 @@ const HELP = `🗞 ایران لاین | Iran Line News
 کلیدهای API فقط از طریق Cloudflare Secrets تنظیم می‌شوند.`;
 
 async function reply(tg, chatId, text, extra = {}) {
-  return tg('sendMessage', { chat_id: chatId, text: directionSafe(text), ...extra });
+  return tg('sendMessage', { chat_id: chatId, text: directionSafe(sanitizeHtml(text)), ...extra });
+}
+
+async function setChannel(store, tg, chatId) {
+  await store.setSetting('channel_id', chatId);
+  try {
+    const chat = await tg('getChat', { chat_id: chatId });
+    await store.setSetting('channel_username', chat.username ? `@${chat.username}` : null);
+  } catch (e) {
+    console.warn('getChat failed', { error: e.message });
+  }
 }
 
 export async function handleMessage(store, tg, env, message) {
@@ -76,7 +86,7 @@ export async function handleMessage(store, tg, env, message) {
   if (origin?.type === 'channel' && origin.chat?.id && admin) {
     const channelId = await store.getSetting('channel_id', null);
     if (channelId === null) {
-      await store.setSetting('channel_id', origin.chat.id);
+      await setChannel(store, tg, origin.chat.id);
       await reply(tg, message.chat.id, `✅ کانال مقصد تنظیم شد: ${origin.chat.id}`);
     } else if (channelId === origin.chat.id) {
       await reply(tg, message.chat.id, `این کانال همین حالا تنظیم شده است: ${channelId}`);
@@ -112,15 +122,20 @@ export async function handleMessage(store, tg, env, message) {
     return reply(tg, message.chat.id, '📥 دریافت شد و پردازش شد. نتیجه در /queue یا کانال می‌آید.');
   }
 
-  const adminCommands = ['/setchannel', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, '⛔ این دستور فقط برای مدیر ربات است.');
     switch (command) {
       case '/setchannel': {
         const id = Number(args[0]);
         if (!Number.isInteger(id)) return reply(tg, message.chat.id, 'کاربرد: /setchannel <chat_id>');
-        await store.setSetting('channel_id', id);
+        await setChannel(store, tg, id);
         return reply(tg, message.chat.id, `✅ کانال مقصد تنظیم شد: ${id}`);
+      }
+      case '/setusername': {
+        const username = args[0] ? (args[0].startsWith('@') ? args[0] : `@${args[0]}`) : null;
+        await store.setSetting('channel_username', username);
+        return reply(tg, message.chat.id, username ? `✅ امضای کانال تنظیم شد: ${username}` : '✅ امضای کانال پاک شد.');
       }
       case '/addsource': {
         const url = args[0];
@@ -188,8 +203,9 @@ export async function handleCallback(store, tg, env, query) {
   if (item.status === 'published') return answer('✅ این خبر قبلاً منتشر شده است.');
   const channelId = await store.getSetting('channel_id', null);
   if (channelId === null) return answer('❌ ابتدا کانال را تنظیم کنید');
+  const channelUsername = await store.getSetting('channel_username', null);
   try {
-    await publishItem(env, tg, channelId, item);
+    await publishItem(env, tg, channelId, item, channelUsername);
     item.status = 'published';
     item.publishedAt = new Date().toISOString();
     await store.updateItem(item);

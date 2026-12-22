@@ -8,6 +8,7 @@ const COMMANDS = [
   { command: 'help', description: 'راهنما / Help' },
   { command: 'setup', description: 'راه‌اندازی اولیه / Bootstrap admin' },
   { command: 'setchannel', description: 'تنظیم کانال / Set channel' },
+  { command: 'setusername', description: 'امضای کانال / Channel signature' },
   { command: 'addsource', description: 'افزودن منبع RSS / Add RSS source' },
   { command: 'sourcelist', description: 'لیست منابع / List sources' },
   { command: 'deletesource', description: 'حذف منبع / Delete source' },
