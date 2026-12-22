@@ -32,6 +32,18 @@ async function sendPhoto(env, chatId, bytes, caption) {
   return data.result;
 }
 
+async function sendVideo(env, chatId, bytes, caption) {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  form.append('video', new Blob([bytes], { type: 'video/mp4' }), 'video.mp4');
+  form.append('caption', caption.slice(0, 1000));
+  form.append('parse_mode', 'HTML');
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendVideo`, { method: 'POST', body: form });
+  const data = await res.json();
+  if (!data.ok) throw new Error(`sendVideo: ${data.description}`);
+  return data.result;
+}
+
 export async function publishItem(env, tg, channelId, item, channelUsername, includeSource = true) {
   const text = buildPostText({
     post: item.post,
@@ -40,6 +52,14 @@ export async function publishItem(env, tg, channelId, item, channelUsername, inc
     channelUsername,
     includeSource,
   });
+  if (item.videoFileId) {
+    try {
+      const bytes = await telegramFileBytes(env, item.videoFileId);
+      return await sendVideo(env, channelId, bytes, text);
+    } catch (e) {
+      console.warn('video publish failed, falling back to text only', { error: e.message });
+    }
+  }
   if (item.photoFileId || item.imageUrl) {
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
