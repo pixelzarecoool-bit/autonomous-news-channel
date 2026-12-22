@@ -3,6 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseFeed, itemGuid, hashText } from '../tgcloud/lib/rss.js';
 import { buildPostText, postKeyboard, approvalKeyboard } from '../tgcloud/lib/format.js';
+import { directionSafe } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
 import { DEFAULT_SOURCES, DEFAULTS } from '../tgcloud/lib/config.js';
 
@@ -74,7 +75,7 @@ function llmProvidersFromEnv() {
 async function notifyAdmins(state, text, replyMarkup) {
   for (const id of state.adminIds) {
     try {
-      await tg('sendMessage', { chat_id: id, text, reply_markup: replyMarkup });
+      await tg('sendMessage', { chat_id: id, text: directionSafe(text), reply_markup: replyMarkup });
     } catch (e) {
       console.warn('notifyAdmins failed', { chatId: id, error: e.message });
     }
@@ -204,7 +205,7 @@ async function scan(state) {
 }
 
 async function reply(chatId, text, extra = {}) {
-  return tg('sendMessage', { chat_id: chatId, text, ...extra });
+  return tg('sendMessage', { chat_id: chatId, text: directionSafe(text), ...extra });
 }
 
 function isAdmin(state, tgId) {
@@ -217,6 +218,14 @@ async function handleMessage(state, message) {
   const command = (raw || '').split('@')[0].toLowerCase();
   const fromId = message.from?.id;
   const admin = isAdmin(state, fromId);
+
+  const isBootstrap = command === '/setup' && state.adminIds.length === 0;
+  if (!admin && !isBootstrap) {
+    if (command === '/start' || command === '/help') {
+      return reply(message.chat.id, '🔒 این ربات خصوصی است / This bot is private.\nفقط مدیر کانال می‌تواند از آن استفاده کند.');
+    }
+    return reply(message.chat.id, '⛔ دسترسی مجاز نیست. این ربات فقط برای مدیر کانال است. / Access denied — admin only.');
+  }
 
   if (command === '/start' || command === '/help') return reply(message.chat.id, HELP);
 

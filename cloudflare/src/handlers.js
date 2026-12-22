@@ -1,5 +1,6 @@
 import { hashText } from '../../tgcloud/lib/rss.js';
 import { approvalKeyboard } from '../../tgcloud/lib/format.js';
+import { directionSafe } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
 import { processItem, scan } from './processor.js';
 
@@ -20,7 +21,7 @@ const HELP = `🗞 ایران لاین | Iran Line News
 کلیدهای API فقط از طریق Cloudflare Secrets تنظیم می‌شوند.`;
 
 async function reply(tg, chatId, text, extra = {}) {
-  return tg('sendMessage', { chat_id: chatId, text, ...extra });
+  return tg('sendMessage', { chat_id: chatId, text: directionSafe(text), ...extra });
 }
 
 export async function handleMessage(store, tg, env, message) {
@@ -30,6 +31,14 @@ export async function handleMessage(store, tg, env, message) {
   const fromId = message.from?.id;
   const adminIds = await store.getSetting('admin_ids', []);
   const admin = fromId != null && adminIds.includes(fromId);
+
+  const isBootstrap = command === '/setup' && adminIds.length === 0;
+  if (!admin && !isBootstrap) {
+    if (command === '/start' || command === '/help') {
+      return reply(tg, message.chat.id, '🔒 این ربات خصوصی است / This bot is private.\nفقط مدیر کانال می‌تواند از آن استفاده کند.');
+    }
+    return reply(tg, message.chat.id, '⛔ دسترسی مجاز نیست. این ربات فقط برای مدیر کانال است. / Access denied — admin only.');
+  }
 
   if (command === '/start' || command === '/help') return reply(tg, message.chat.id, HELP);
 
