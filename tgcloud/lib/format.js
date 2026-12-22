@@ -6,7 +6,7 @@ Format rules:
 - Write in natural, fluent, friendly Persian.
 - Start with 1 to 3 relevant emojis or flags that match the news (for example 🚨 for breaking news, 🇺🇸💥🇮🇷 for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space — never on a separate line. Never use more than 3 emojis.
 - First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags).
-- Then 2-4 short, friendly sentences or short lines summarizing the key points. Keep it brief: about 60-90 words for minor news; up to 150 words for major news with one short analytical sentence about why it matters.
+- Then vary length deliberately per item, like top Telegram channels: for some items output ONLY the emoji + bold headline; for others the headline plus 1 short paragraph (1-2 sentences); for major news the headline plus up to 2 short paragraphs and one short analytical sentence about why it matters. Keep every post concise and friendly.
 - Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
 
 Importance rules:
@@ -25,11 +25,12 @@ export function buildPrompt(item) {
   return `${source}${profile}${link}Headline: ${item.title}\n\nContent:\n${item.content || '(no content provided)'}`;
 }
 
-export function buildPostText({ post, title, sourceLabel, channelUsername }) {
+export function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true }) {
   const body = sanitizeHtml(normalizePost(post || title || ''));
-  const sourceLine = sourceLabel ? `\n\nمنبع: ${sourceLabel}` : '';
+  const sourceLine = includeSource && sourceLabel ? `\n\nمنبع: ${sourceLabel}` : '';
+  const text = directionSafe(`${body}${sourceLine}`);
   const signature = channelUsername ? `\n${channelUsername}` : '';
-  return directionSafe(`${body}${sourceLine}${signature}`);
+  return `${text}${signature}`;
 }
 
 export function approvalKeyboard(itemId) {

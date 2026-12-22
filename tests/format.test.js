@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildPrompt, buildPostText, approvalKeyboard, SYSTEM_PROMPT } from '../tgcloud/lib/format.js';
-import { maskKey, PROVIDERS, DEFAULT_SOURCES } from '../tgcloud/lib/config.js';
+import { maskKey, PROVIDERS, DEFAULT_SOURCES, mergeSources } from '../tgcloud/lib/config.js';
 
 test('buildPrompt embeds title, content and source', () => {
   const prompt = buildPrompt({ title: 'Headline', content: 'Body text', url: 'https://x.test/1', sourceName: 'Src' });
@@ -14,8 +14,36 @@ test('buildPrompt embeds title, content and source', () => {
 test('buildPostText adds source label and channel signature without links', () => {
   const text = buildPostText({ post: 'متن تولیدشده', title: 'T', sourceLabel: 'بی بی سی', channelUsername: '@IranLineNews' });
   assert.ok(text.includes('منبع: بی بی سی'));
-  assert.ok(text.includes('IranLineNews'));
+  assert.ok(text.includes('\n@IranLineNews'));
   assert.ok(!text.includes('http'));
+});
+
+test('buildPostText keeps @username raw and clickable', () => {
+  const text = buildPostText({ post: 'خبر', title: 'T', channelUsername: '@IranLineNews' });
+  assert.ok(text.includes('\n@IranLineNews'));
+  assert.ok(!text.includes('\u2066IranLineNews'));
+});
+
+test('buildPostText can hide the source label', () => {
+  const text = buildPostText({ post: 'خبر', title: 'T', sourceLabel: 'بی بی سی', channelUsername: '@IranLineNews', includeSource: false });
+  assert.ok(!text.includes('منبع:'));
+  assert.ok(text.includes('@IranLineNews'));
+});
+
+test('mergeSources enriches stored sources with labels and profiles', () => {
+  const stored = [{ id: 'isna', type: 'rss', url: 'https://www.isna.ir/rss', name: 'ISNA (ایسنا)', active: false }];
+  const merged = mergeSources(stored);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].label, 'ایسنا');
+  assert.ok(merged[0].profile);
+  assert.equal(merged[0].active, false);
+});
+
+test('mergeSources returns defaults when empty and never resurrects deletions', () => {
+  assert.equal(mergeSources(null).length, DEFAULT_SOURCES.length);
+  const stored = [{ id: 'isna', type: 'rss', url: 'https://x', name: 'ISNA', active: true }];
+  const merged = mergeSources(stored);
+  assert.ok(!merged.some((s) => s.id === 'bbc-persian'));
 });
 
 test('buildPostText falls back to title without post', () => {

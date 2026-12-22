@@ -31,6 +31,11 @@ var DEFAULT_SOURCES = [
   { id: "bbc-world", type: "rss", url: "http://feeds.bbci.co.uk/news/rss.xml", name: "BBC World", label: "\u0628\u06CC \u0628\u06CC \u0633\u06CC", profile: "International - war and geopolitics, high priority", active: true },
   { id: "middle-east-eye", type: "rss", url: "https://www.middleeasteye.net/rss", name: "Middle East Eye", label: "\u0645\u06CC\u062F\u0644 \u0627\u06CC\u0633\u062A \u0622\u06CC", profile: "Middle East focused analysis - high priority", active: true }
 ];
+function mergeSources(stored) {
+  if (!Array.isArray(stored)) return DEFAULT_SOURCES.map((s) => ({ ...s }));
+  const defaultsById = new Map(DEFAULT_SOURCES.map((d) => [d.id, d]));
+  return stored.map((s) => ({ ...defaultsById.get(s.id) || {}, ...s }));
+}
 var DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,
@@ -54,8 +59,7 @@ function createStore(env) {
     await DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, JSON.stringify(value)).run();
   }
   async function getSources() {
-    const sources = await getSetting("sources", null);
-    return Array.isArray(sources) ? sources : DEFAULT_SOURCES.map((s) => ({ ...s }));
+    return mergeSources(await getSetting("sources", null));
   }
   async function setSources(sources) {
     await setSetting("sources", sources);
@@ -219,8 +223,10 @@ var PDI = "\u2069";
 var SKIP_RE = /(<[^>]+>|&[a-zA-Z][a-zA-Z0-9]*;)/g;
 var LATIN_RE = /[A-Za-z0-9][A-Za-z0-9@._:+\-/%#]*/g;
 var EMOJI_ONLY_RE = /^[\p{Extended_Pictographic}\p{Regional_Indicator}\uFE0F\u200D\s]+$/u;
+var RTL_RE = /[\u0600-\u06FF]/;
 function directionSafe(text) {
   if (typeof text !== "string" || text.length === 0) return text;
+  if (!RTL_RE.test(text)) return text;
   return text.split(SKIP_RE).map((part) => part.startsWith("<") || part.startsWith("&") ? part : part.replace(LATIN_RE, (m) => `${LRI}${m}${PDI}`)).join("");
 }
 function sanitizeHtml(text) {
@@ -243,7 +249,7 @@ Format rules:
 - Write in natural, fluent, friendly Persian.
 - Start with 1 to 3 relevant emojis or flags that match the news (for example \u{1F6A8} for breaking news, \u{1F1FA}\u{1F1F8}\u{1F4A5}\u{1F1EE}\u{1F1F7} for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space \u2014 never on a separate line. Never use more than 3 emojis.
 - First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags).
-- Then 2-4 short, friendly sentences or short lines summarizing the key points. Keep it brief: about 60-90 words for minor news; up to 150 words for major news with one short analytical sentence about why it matters.
+- Then vary length deliberately per item, like top Telegram channels: for some items output ONLY the emoji + bold headline; for others the headline plus 1 short paragraph (1-2 sentences); for major news the headline plus up to 2 short paragraphs and one short analytical sentence about why it matters. Keep every post concise and friendly.
 - Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
 
 Importance rules:
@@ -266,14 +272,15 @@ function buildPrompt(item) {
 Content:
 ${item.content || "(no content provided)"}`;
 }
-function buildPostText({ post, title, sourceLabel, channelUsername }) {
+function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true }) {
   const body = sanitizeHtml(normalizePost(post || title || ""));
-  const sourceLine = sourceLabel ? `
+  const sourceLine = includeSource && sourceLabel ? `
 
 \u0645\u0646\u0628\u0639: ${sourceLabel}` : "";
+  const text = directionSafe(`${body}${sourceLine}`);
   const signature = channelUsername ? `
 ${channelUsername}` : "";
-  return directionSafe(`${body}${sourceLine}${signature}`);
+  return `${text}${signature}`;
 }
 function approvalKeyboard(itemId) {
   return {
@@ -314,12 +321,13 @@ async function sendPhoto(env, chatId, bytes, caption) {
   if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
   return data.result;
 }
-async function publishItem(env, tg, channelId, item, channelUsername) {
+async function publishItem(env, tg, channelId, item, channelUsername, includeSource = true) {
   const text = buildPostText({
     post: item.post,
     title: item.title,
     sourceLabel: item.sourceLabel || item.sourceName,
-    channelUsername
+    channelUsername,
+    includeSource
   });
   if (item.photoFileId || item.imageUrl) {
     try {
@@ -490,13 +498,14 @@ async function processItem(store, tg, env, item) {
     const autoPublish = await store.getSetting("auto_publish", DEFAULTS.autoPublish);
     if (shouldPublishDirectly({ item, autoPublish, channelId })) {
       const channelUsername = await resolveChannelUsername(store, tg, channelId);
-      await publishItem(env, tg, channelId, item, channelUsername);
+      const includeSource = await store.getSetting("show_source", true);
+      await publishItem(env, tg, channelId, item, channelUsername, includeSource);
       item.status = "published";
       item.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
     } else {
       item.status = "draft";
-      const reason = item.sourceId === "forward" ? "\u0641\u0648\u0631\u0648\u0627\u0631\u062F \u0634\u0645\u0627" : `\u0627\u0647\u0645\u06CC\u062A: ${importance === "high" ? "\u0632\u06CC\u0627\u062F" : "\u06A9\u0645"}`;
-      await notifyAdmins(store, tg, `\u{1F4DD} \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 \u062C\u062F\u06CC\u062F #${item.id} (${reason})
+      const reason = item.sourceId === "forward" ? "Your forward" : `Importance: ${importance}`;
+      await notifyAdmins(store, tg, `\u{1F4DD} New draft #${item.id} (${reason})
 
 ${item.post}`, approvalKeyboard(item.id));
     }
@@ -552,21 +561,22 @@ async function scan(store, tg, env) {
 }
 
 // cloudflare/src/handlers.js
-var HELP = `\u{1F5DE} \u0627\u06CC\u0631\u0627\u0646 \u0644\u0627\u06CC\u0646 | Iran Line News
+var HELP = `\u{1F5DE} Iran Line \u2014 admin commands:
 
-\u062F\u0633\u062A\u0648\u0631\u0647\u0627\u06CC \u0645\u062F\u06CC\u0631 / Admin commands:
-/setup \u2014 \u0631\u0627\u0647\u200C\u0627\u0646\u062F\u0627\u0632\u06CC \u0627\u0648\u0644\u06CC\u0647
-(\u06CC\u0627 \u06CC\u06A9 \u067E\u0633\u062A \u0627\u0632 \u06A9\u0627\u0646\u0627\u0644 \u062E\u0648\u062F\u062A\u0627\u0646 \u0631\u0627 \u0628\u0631\u0627\u06CC \u0631\u0628\u0627\u062A \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F \u062A\u0627 \u06A9\u0627\u0646\u0627\u0644 \u062A\u0646\u0638\u06CC\u0645 \u0634\u0648\u062F)
-/setchannel <chat_id> \u2014 \u062A\u0646\u0638\u06CC\u0645 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F
-/addsource <rss_url> [\u0646\u0627\u0645] \u2014 \u0627\u0641\u0632\u0648\u062F\u0646 \u0645\u0646\u0628\u0639 RSS
-/sourcelist \u2014 \u0644\u06CC\u0633\u062A \u0645\u0646\u0627\u0628\u0639
-/deletesource <id> \u2014 \u062D\u0630\u0641 \u0645\u0646\u0628\u0639
-/autopublish <on|off> \u2014 \u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0627\u062E\u0628\u0627\u0631 \u0645\u0647\u0645
-/scan \u2014 \u0627\u062C\u0631\u0627\u06CC \u0641\u0648\u0631\u06CC \u0627\u0633\u06A9\u0646
-/queue \u2014 \u0635\u0641 \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633\u200C\u0647\u0627
-/status \u2014 \u0648\u0636\u0639\u06CC\u062A \u0631\u0628\u0627\u062A
+/setup \u2014 bootstrap admin
+(or forward a post from your channel to auto-set it)
+/setchannel <chat_id> \u2014 set destination channel
+/setusername <@username|off> \u2014 channel signature (no args shows current)
+/source <on|off> \u2014 show/hide source label in posts
+/addsource <rss_url> [name] \u2014 add RSS source
+/sourcelist \u2014 list sources
+/deletesource <id> \u2014 delete source
+/autopublish <on|off> \u2014 auto-publish important news
+/scan \u2014 scan sources now
+/queue \u2014 review drafts
+/status \u2014 bot status
 
-\u06A9\u0644\u06CC\u062F\u0647\u0627\u06CC API \u0641\u0642\u0637 \u0627\u0632 \u0637\u0631\u06CC\u0642 Cloudflare Secrets \u062A\u0646\u0638\u06CC\u0645 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.`;
+API keys are set only via platform secrets, never in chat.`;
 async function reply(tg, chatId, text, extra = {}) {
   return tg("sendMessage", { chat_id: chatId, text: directionSafe(sanitizeHtml(text)), ...extra });
 }
@@ -580,22 +590,22 @@ async function handleMessage(store, tg, env, message) {
   const isBootstrap = command === "/setup" && adminIds.length === 0;
   if (!admin && !isBootstrap) {
     if (command === "/start" || command === "/help") {
-      return reply(tg, message.chat.id, "\u{1F512} \u0627\u06CC\u0646 \u0631\u0628\u0627\u062A \u062E\u0635\u0648\u0635\u06CC \u0627\u0633\u062A / This bot is private.\n\u0641\u0642\u0637 \u0645\u062F\u06CC\u0631 \u06A9\u0627\u0646\u0627\u0644 \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0627\u0632 \u0622\u0646 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646\u062F.");
+      return reply(tg, message.chat.id, "\u{1F512} This bot is private. Only the channel admin can use it.");
     }
-    return reply(tg, message.chat.id, "\u26D4 \u062F\u0633\u062A\u0631\u0633\u06CC \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A. \u0627\u06CC\u0646 \u0631\u0628\u0627\u062A \u0641\u0642\u0637 \u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631 \u06A9\u0627\u0646\u0627\u0644 \u0627\u0633\u062A. / Access denied \u2014 admin only.");
+    return reply(tg, message.chat.id, "\u26D4 Access denied \u2014 admin only.");
   }
   if (command === "/start" || command === "/help") return reply(tg, message.chat.id, HELP);
   if (command === "/setup") {
     if (adminIds.length === 0) {
       await store.setSetting("admin_ids", [fromId]);
-      await reply(tg, message.chat.id, `\u2705 \u0634\u0645\u0627 \u0628\u0647\u200C\u0639\u0646\u0648\u0627\u0646 \u0645\u062F\u06CC\u0631 \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F\u06CC\u062F (id: ${fromId}).
+      await reply(tg, message.chat.id, `\u2705 You are now the admin (id: ${fromId}).
 
-\u062D\u0627\u0644\u0627 \u06CC\u06A9 \u067E\u0633\u062A \u0627\u0632 \u06A9\u0627\u0646\u0627\u0644 \u062E\u0648\u062F\u062A\u0627\u0646 \u0631\u0627 \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F\u060C \u0633\u067E\u0633 /autopublish on`);
+Next: forward a post from your channel to set it, then /autopublish on`);
     } else if (admin) {
       const channelId = await store.getSetting("channel_id", null);
-      await reply(tg, message.chat.id, `\u0645\u062F\u06CC\u0631 \u062A\u0623\u06CC\u06CC\u062F \u0634\u062F. \u06A9\u0627\u0646\u0627\u0644: ${channelId ?? "\u062A\u0646\u0638\u06CC\u0645 \u0646\u0634\u062F\u0647"} | \u0645\u0646\u0627\u0628\u0639: ${(await store.getSources()).length}`);
+      await reply(tg, message.chat.id, `Admin confirmed. Channel: ${channelId ?? "not set"} | Sources: ${(await store.getSources()).length}`);
     } else {
-      await reply(tg, message.chat.id, "\u26D4 \u0631\u0628\u0627\u062A \u0642\u0628\u0644\u0627\u064B \u0631\u0627\u0647\u200C\u0627\u0646\u062F\u0627\u0632\u06CC \u0634\u062F\u0647 \u0627\u0633\u062A.");
+      await reply(tg, message.chat.id, "\u26D4 This bot has already been set up.");
     }
     return;
   }
@@ -606,26 +616,26 @@ async function handleMessage(store, tg, env, message) {
     const sources = await store.getSources();
     const channelId = await store.getSetting("channel_id", null);
     const autoPublish = await store.getSetting("auto_publish", false);
-    return reply(tg, message.chat.id, `\u{1F4CA} \u0648\u0636\u0639\u06CC\u062A \u0631\u0628\u0627\u062A
+    return reply(tg, message.chat.id, `\u{1F4CA} Bot status
 
-\u0645\u062F\u06CC\u0631\u0627\u0646: ${adminIds.length}
-\u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F: ${channelId ?? "\u274C \u062A\u0646\u0638\u06CC\u0645 \u0646\u0634\u062F\u0647"}
-\u0645\u0646\u0627\u0628\u0639 RSS: ${sources.length} (${sources.filter((s) => s.active !== false).length} \u0641\u0639\u0627\u0644)
-\u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631: ${autoPublish ? "\u2705 \u0641\u0639\u0627\u0644" : "\u23F8 \u063A\u06CC\u0631\u0641\u0639\u0627\u0644"}
-\u062C\u062F\u06CC\u062F: ${count("new")} | \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633: ${count("draft")} | \u0645\u0646\u062A\u0634\u0631\u0634\u062F\u0647: ${count("published")}
-\u0622\u062E\u0631\u06CC\u0646 \u0627\u0633\u06A9\u0646: ${last ? `${last.time} \u2014 \u062C\u062F\u06CC\u062F: ${last.inserted}, \u062E\u0637\u0627\u0647\u0627: ${last.errors.length}` : "\u0647\u0646\u0648\u0632 \u0627\u062C\u0631\u0627 \u0646\u0634\u062F\u0647"}`);
+Admins: ${adminIds.length}
+Destination channel: ${channelId ?? "\u274C not set"}
+RSS sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
+Auto-publish: ${autoPublish ? "\u2705 on" : "\u23F8 off"}
+New: ${count("new")} | Drafts: ${count("draft")} | Published: ${count("published")}
+Last scan: ${last ? `${last.time} \u2014 new: ${last.inserted}, errors: ${last.errors.length}` : "not run yet"}`);
   }
   const origin = message.forward_origin;
   if (origin?.type === "channel" && origin.chat?.id && admin) {
     const channelId = await store.getSetting("channel_id", null);
     if (channelId === null) {
       await setChannel(store, tg, origin.chat.id);
-      await reply(tg, message.chat.id, `\u2705 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${origin.chat.id}`);
+      await reply(tg, message.chat.id, `\u2705 Destination channel set: ${origin.chat.id}`);
     } else if (channelId === origin.chat.id) {
-      await reply(tg, message.chat.id, `\u0627\u06CC\u0646 \u06A9\u0627\u0646\u0627\u0644 \u0647\u0645\u06CC\u0646 \u062D\u0627\u0644\u0627 \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F\u0647 \u0627\u0633\u062A: ${channelId}`);
+      await reply(tg, message.chat.id, `This channel is already set: ${channelId}`);
     } else {
-      await reply(tg, message.chat.id, `\u06A9\u0627\u0646\u0627\u0644 \u0641\u0639\u0644\u06CC: ${channelId}
-\u0628\u0631\u0627\u06CC \u062A\u063A\u06CC\u06CC\u0631: /setchannel ${origin.chat.id}`);
+      await reply(tg, message.chat.id, `Current channel: ${channelId}
+To change: /setchannel ${origin.chat.id}`);
     }
     return;
   }
@@ -633,11 +643,11 @@ async function handleMessage(store, tg, env, message) {
     const text2 = message.text || message.caption || "";
     const hasPhoto = Array.isArray(message.photo) && message.photo.length > 0;
     if (!text2.trim()) {
-      return reply(tg, message.chat.id, hasPhoto ? "\u0644\u0637\u0641\u0627\u064B \u0628\u0631\u0627\u06CC \u0639\u06A9\u0633\u060C \u06A9\u067E\u0634\u0646 \u06CC\u0627 \u0645\u062A\u0646 \u062E\u0628\u0631 \u0631\u0627 \u0647\u0645 \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F." : "\u0644\u0637\u0641\u0627\u064B \u067E\u0633\u062A\u200C\u0647\u0627\u06CC \u0645\u062A\u0646\u06CC \u0631\u0627 \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F.");
+      return reply(tg, message.chat.id, hasPhoto ? "Please forward the photo together with its caption or news text." : "Please forward text posts.");
     }
     const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? "unknown"}:${origin.message_id ?? message.message_id}`;
     const guid = `fwd:${hashText(originKey)}`;
-    if (await store.getItemByGuid(guid)) return reply(tg, message.chat.id, "\u{1F501} \u0627\u06CC\u0646 \u067E\u0633\u062A \u0642\u0628\u0644\u0627\u064B \u062B\u0628\u062A \u0634\u062F\u0647 \u0628\u0648\u062F.");
+    if (await store.getItemByGuid(guid)) return reply(tg, message.chat.id, "\u{1F501} This post was already registered.");
     const item = await store.createItem({
       guid,
       sourceId: "forward",
@@ -652,65 +662,84 @@ async function handleMessage(store, tg, env, message) {
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     });
     await processItem(store, tg, env, item);
-    return reply(tg, message.chat.id, "\u{1F4E5} \u062F\u0631\u06CC\u0627\u0641\u062A \u0634\u062F \u0648 \u067E\u0631\u062F\u0627\u0632\u0634 \u0634\u062F. \u0646\u062A\u06CC\u062C\u0647 \u062F\u0631 /queue \u06CC\u0627 \u06A9\u0627\u0646\u0627\u0644 \u0645\u06CC\u200C\u0622\u06CC\u062F.");
+    return reply(tg, message.chat.id, "\u{1F4E5} Received and processed. Result will appear in /queue or the channel.");
   }
-  const adminCommands = ["/setchannel", "/setusername", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];
+  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];
   if (adminCommands.includes(command)) {
-    if (!admin) return reply(tg, message.chat.id, "\u26D4 \u0627\u06CC\u0646 \u062F\u0633\u062A\u0648\u0631 \u0641\u0642\u0637 \u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631 \u0631\u0628\u0627\u062A \u0627\u0633\u062A.");
+    if (!admin) return reply(tg, message.chat.id, "\u26D4 Access denied \u2014 admin only.");
     switch (command) {
       case "/setchannel": {
         const id = Number(args[0]);
-        if (!Number.isInteger(id)) return reply(tg, message.chat.id, "\u06A9\u0627\u0631\u0628\u0631\u062F: /setchannel <chat_id>");
+        if (!Number.isInteger(id)) return reply(tg, message.chat.id, "Usage: /setchannel <chat_id>");
         await setChannel(store, tg, id);
-        return reply(tg, message.chat.id, `\u2705 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${id}`);
+        return reply(tg, message.chat.id, `\u2705 Destination channel set: ${id}`);
       }
       case "/setusername": {
-        const username = args[0] ? args[0].startsWith("@") ? args[0] : `@${args[0]}` : null;
+        const current = await store.getSetting("channel_username", null);
+        if (!args[0]) {
+          return reply(tg, message.chat.id, `Current signature: ${current ?? "not set"}
+Usage: /setusername @username or /setusername off`);
+        }
+        if (args[0].toLowerCase() === "off") {
+          await store.setSetting("channel_username", null);
+          return reply(tg, message.chat.id, "\u2705 Channel signature cleared.");
+        }
+        const username = args[0].startsWith("@") ? args[0] : `@${args[0]}`;
         await store.setSetting("channel_username", username);
-        return reply(tg, message.chat.id, username ? `\u2705 \u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${username}` : "\u2705 \u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 \u067E\u0627\u06A9 \u0634\u062F.");
+        return reply(tg, message.chat.id, `\u2705 Channel signature set: ${username}`);
+      }
+      case "/source": {
+        const current = await store.getSetting("show_source", true);
+        const mode = (args[0] || "").toLowerCase();
+        if (!["on", "off"].includes(mode)) {
+          return reply(tg, message.chat.id, `Source label is currently: ${current ? "ON" : "OFF"}
+Usage: /source <on|off>`);
+        }
+        await store.setSetting("show_source", mode === "on");
+        return reply(tg, message.chat.id, mode === "on" ? "\u2705 Source label will be shown in posts." : "\u23F8 Source label hidden in posts.");
       }
       case "/addsource": {
         const url = args[0];
-        if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, "\u06A9\u0627\u0631\u0628\u0631\u062F: /addsource <rss_url> [\u0646\u0627\u0645]");
+        if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, "Usage: /addsource <rss_url> [name]");
         const sources = await store.getSources();
-        if (sources.some((s) => s.url === url)) return reply(tg, message.chat.id, "\u0627\u06CC\u0646 \u0645\u0646\u0628\u0639 \u0642\u0628\u0644\u0627\u064B \u0627\u0636\u0627\u0641\u0647 \u0634\u062F\u0647 \u0627\u0633\u062A.");
+        if (sources.some((s) => s.url === url)) return reply(tg, message.chat.id, "This source was already added.");
         const name = args.slice(1).join(" ") || new URL(url).hostname;
         sources.push({ id: hashText(url), type: "rss", url, name, active: true });
         await store.setSources(sources);
-        return reply(tg, message.chat.id, `\u2705 \u0645\u0646\u0628\u0639 \u0627\u0636\u0627\u0641\u0647 \u0634\u062F: ${name}`);
+        return reply(tg, message.chat.id, `\u2705 Source added: ${name}`);
       }
       case "/sourcelist": {
         const sources = await store.getSources();
-        if (sources.length === 0) return reply(tg, message.chat.id, "\u0647\u0646\u0648\u0632 \u0645\u0646\u0628\u0639\u06CC \u0627\u0636\u0627\u0641\u0647 \u0646\u0634\u062F\u0647.");
+        if (sources.length === 0) return reply(tg, message.chat.id, "No sources added yet.");
         const lines = sources.map((s, i) => `${i + 1}. ${s.active !== false ? "\u2705" : "\u26D4"} ${s.name}
    id: ${s.id}
    ${s.url}`);
-        return reply(tg, message.chat.id, `\u0645\u0646\u0627\u0628\u0639 (${sources.length}):
+        return reply(tg, message.chat.id, `Sources (${sources.length}):
 
 ${lines.join("\n\n")}`);
       }
       case "/deletesource": {
         const sources = await store.getSources();
         const next = sources.filter((s) => s.id !== args[0]);
-        if (next.length === sources.length) return reply(tg, message.chat.id, "\u0645\u0646\u0628\u0639\u06CC \u0628\u0627 \u0627\u06CC\u0646 id \u067E\u06CC\u062F\u0627 \u0646\u0634\u062F. /sourcelist \u0631\u0627 \u0628\u0628\u06CC\u0646\u06CC\u062F.");
+        if (next.length === sources.length) return reply(tg, message.chat.id, "No source with that id found. Check /sourcelist.");
         await store.setSources(next);
-        return reply(tg, message.chat.id, "\u2705 \u0645\u0646\u0628\u0639 \u062D\u0630\u0641 \u0634\u062F.");
+        return reply(tg, message.chat.id, "\u2705 Source deleted.");
       }
       case "/autopublish": {
         const mode = (args[0] || "").toLowerCase();
-        if (!["on", "off"].includes(mode)) return reply(tg, message.chat.id, "\u06A9\u0627\u0631\u0628\u0631\u062F: /autopublish <on|off>");
+        if (!["on", "off"].includes(mode)) return reply(tg, message.chat.id, "Usage: /autopublish <on|off>");
         await store.setSetting("auto_publish", mode === "on");
-        return reply(tg, message.chat.id, mode === "on" ? "\u2705 \u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0641\u0639\u0627\u0644 \u0634\u062F. \u0627\u062E\u0628\u0627\u0631 \u0645\u0647\u0645 \u0645\u0633\u062A\u0642\u06CC\u0645 \u0645\u0646\u062A\u0634\u0631 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F\u061B \u0628\u0642\u06CC\u0647 \u0628\u0631\u0627\u06CC \u062A\u0623\u06CC\u06CC\u062F \u0634\u0645\u0627 \u0645\u06CC\u200C\u0622\u06CC\u0646\u062F." : "\u23F8 \u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631 \u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u0634\u062F. \u0647\u0645\u0647 \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633\u200C\u0647\u0627 \u0628\u0631\u0627\u06CC \u062A\u0623\u06CC\u06CC\u062F \u0634\u0645\u0627 \u0645\u06CC\u200C\u0622\u06CC\u0646\u062F.");
+        return reply(tg, message.chat.id, mode === "on" ? "\u2705 Auto-publish ON. Important beat-matching news posts directly; the rest waits for your review." : "\u23F8 Auto-publish OFF. All drafts wait for your review.");
       }
       case "/scan": {
         const stats = await scan(store, tg, env);
-        return reply(tg, message.chat.id, `\u2705 \u0627\u0633\u06A9\u0646 \u0627\u0646\u062C\u0627\u0645 \u0634\u062F: ${stats.inserted} \u062E\u0628\u0631 \u062C\u062F\u06CC\u062F\u060C ${stats.processed} \u067E\u0631\u062F\u0627\u0632\u0634\u200C\u0634\u062F\u0647\u060C ${stats.errors.length} \u062E\u0637\u0627.`);
+        return reply(tg, message.chat.id, `\u2705 Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
       }
       case "/queue": {
         const drafts = (await store.listItems()).filter((i) => i.status === "draft").sort((a, b) => b.id - a.id).slice(0, 5);
-        if (drafts.length === 0) return reply(tg, message.chat.id, "\u{1F4ED} \u0635\u0641 \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 \u062E\u0627\u0644\u06CC \u0627\u0633\u062A.");
+        if (drafts.length === 0) return reply(tg, message.chat.id, "\u{1F4ED} Draft queue is empty.");
         for (const item of drafts) {
-          await reply(tg, message.chat.id, `\u{1F4DD} \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 #${item.id} \u2014 ${item.title}
+          await reply(tg, message.chat.id, `\u{1F4DD} Draft #${item.id} \u2014 ${item.title}
 
 ${item.post || ""}`, { reply_markup: approvalKeyboard(item.id) });
         }
@@ -718,7 +747,7 @@ ${item.post || ""}`, { reply_markup: approvalKeyboard(item.id) });
       }
     }
   }
-  return reply(tg, message.chat.id, `\u062F\u0633\u062A\u0648\u0631 \u0634\u0646\u0627\u062E\u062A\u0647 \u0646\u0634\u062F.
+  return reply(tg, message.chat.id, `Unknown command.
 ${HELP}`);
 }
 async function handleCallback(store, tg, env, query) {
@@ -733,37 +762,39 @@ async function handleCallback(store, tg, env, query) {
   if (action === "reject") {
     item.status = "rejected";
     await store.updateItem(item);
-    return answer(`\u274C \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 #${itemId} \u0631\u062F \u0634\u062F`);
+    return answer(`\u274C Draft #${itemId} rejected`);
   }
-  if (item.status === "published") return answer("\u2705 \u0627\u06CC\u0646 \u062E\u0628\u0631 \u0642\u0628\u0644\u0627\u064B \u0645\u0646\u062A\u0634\u0631 \u0634\u062F\u0647 \u0627\u0633\u062A.");
+  if (item.status === "published") return answer("\u2705 This news was already published.");
   const channelId = await store.getSetting("channel_id", null);
-  if (channelId === null) return answer("\u274C \u0627\u0628\u062A\u062F\u0627 \u06A9\u0627\u0646\u0627\u0644 \u0631\u0627 \u062A\u0646\u0638\u06CC\u0645 \u06A9\u0646\u06CC\u062F");
+  if (channelId === null) return answer("\u274C Set the channel first (/setchannel)");
   const channelUsername = await resolveChannelUsername(store, tg, channelId);
+  const includeSource = await store.getSetting("show_source", true);
   try {
-    await publishItem(env, tg, channelId, item, channelUsername);
+    await publishItem(env, tg, channelId, item, channelUsername, includeSource);
     item.status = "published";
     item.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
     await store.updateItem(item);
-    await answer(`\u2705 \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 #${itemId} \u062F\u0631 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0646\u062A\u0634\u0631 \u0634\u062F`);
+    await answer(`\u2705 Draft #${itemId} published to the channel`);
   } catch (e) {
-    await answer(`\u274C \u0627\u0646\u062A\u0634\u0627\u0631 \u0646\u0627\u0645\u0648\u0641\u0642: ${String(e.message || e).slice(0, 180)}`);
+    await answer(`\u274C Publish failed: ${String(e.message || e).slice(0, 180)}`);
   }
 }
 
 // cloudflare/src/worker.js
 var COMMANDS = [
-  { command: "start", description: "\u0634\u0631\u0648\u0639 / Start" },
-  { command: "help", description: "\u0631\u0627\u0647\u0646\u0645\u0627 / Help" },
-  { command: "setup", description: "\u0631\u0627\u0647\u200C\u0627\u0646\u062F\u0627\u0632\u06CC \u0627\u0648\u0644\u06CC\u0647 / Bootstrap admin" },
-  { command: "setchannel", description: "\u062A\u0646\u0638\u06CC\u0645 \u06A9\u0627\u0646\u0627\u0644 / Set channel" },
-  { command: "setusername", description: "\u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 / Channel signature" },
-  { command: "addsource", description: "\u0627\u0641\u0632\u0648\u062F\u0646 \u0645\u0646\u0628\u0639 RSS / Add RSS source" },
-  { command: "sourcelist", description: "\u0644\u06CC\u0633\u062A \u0645\u0646\u0627\u0628\u0639 / List sources" },
-  { command: "deletesource", description: "\u062D\u0630\u0641 \u0645\u0646\u0628\u0639 / Delete source" },
-  { command: "autopublish", description: "\u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631 / Auto-publish" },
-  { command: "scan", description: "\u0627\u0633\u06A9\u0646 \u0641\u0648\u0631\u06CC / Scan now" },
-  { command: "queue", description: "\u0628\u0631\u0631\u0633\u06CC \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633\u200C\u0647\u0627 / Review queue" },
-  { command: "status", description: "\u0648\u0636\u0639\u06CC\u062A \u0631\u0628\u0627\u062A / Bot status" }
+  { command: "start", description: "Start" },
+  { command: "help", description: "Help / admin commands" },
+  { command: "setup", description: "Bootstrap admin" },
+  { command: "setchannel", description: "Set destination channel" },
+  { command: "setusername", description: "Channel signature (@username or off)" },
+  { command: "source", description: "Show/hide source label (on|off)" },
+  { command: "addsource", description: "Add RSS source" },
+  { command: "sourcelist", description: "List sources" },
+  { command: "deletesource", description: "Delete source" },
+  { command: "autopublish", description: "Auto-publish important news (on|off)" },
+  { command: "scan", description: "Scan sources now" },
+  { command: "queue", description: "Review drafts" },
+  { command: "status", description: "Bot status" }
 ];
 var worker_default = {
   async fetch(request, env) {

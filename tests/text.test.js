@@ -11,6 +11,11 @@ test('directionSafe leaves pure Persian text unchanged', () => {
   assert.equal(directionSafe(fa), fa);
 });
 
+test('directionSafe leaves pure English text unchanged', () => {
+  const en = 'Hello @IranLineNews — status OK';
+  assert.equal(directionSafe(en), en);
+});
+
 test('directionSafe isolates Latin and digit runs', () => {
   const out = directionSafe('مدل openai/gpt-oss-120b استفاده شد');
   assert.ok(out.includes(`${LRI}openai/gpt-oss-120b${PDI}`));
@@ -32,7 +37,8 @@ test('buildPostText returns direction-safe output with channel signature', () =>
   const text = buildPostText({ post: 'تیتر خبر با Groq', title: 'T', sourceLabel: 'بی بی سی', channelUsername: '@IranLineNews' });
   assert.ok(text.includes(`${LRI}Groq${PDI}`));
   assert.ok(text.includes('منبع:'));
-  assert.ok(text.includes('IranLineNews'));
+  assert.ok(text.includes('\n@IranLineNews'));
+  assert.ok(!text.includes(`${LRI}IranLineNews`));
   assert.ok(!text.includes('http'));
 });
 

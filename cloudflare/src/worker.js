@@ -4,18 +4,19 @@ import { handleMessage, handleCallback } from './handlers.js';
 import { scan } from './processor.js';
 
 const COMMANDS = [
-  { command: 'start', description: 'شروع / Start' },
-  { command: 'help', description: 'راهنما / Help' },
-  { command: 'setup', description: 'راه‌اندازی اولیه / Bootstrap admin' },
-  { command: 'setchannel', description: 'تنظیم کانال / Set channel' },
-  { command: 'setusername', description: 'امضای کانال / Channel signature' },
-  { command: 'addsource', description: 'افزودن منبع RSS / Add RSS source' },
-  { command: 'sourcelist', description: 'لیست منابع / List sources' },
-  { command: 'deletesource', description: 'حذف منبع / Delete source' },
-  { command: 'autopublish', description: 'انتشار خودکار / Auto-publish' },
-  { command: 'scan', description: 'اسکن فوری / Scan now' },
-  { command: 'queue', description: 'بررسی پیش‌نویس‌ها / Review queue' },
-  { command: 'status', description: 'وضعیت ربات / Bot status' },
+  { command: 'start', description: 'Start' },
+  { command: 'help', description: 'Help / admin commands' },
+  { command: 'setup', description: 'Bootstrap admin' },
+  { command: 'setchannel', description: 'Set destination channel' },
+  { command: 'setusername', description: 'Channel signature (@username or off)' },
+  { command: 'source', description: 'Show/hide source label (on|off)' },
+  { command: 'addsource', description: 'Add RSS source' },
+  { command: 'sourcelist', description: 'List sources' },
+  { command: 'deletesource', description: 'Delete source' },
+  { command: 'autopublish', description: 'Auto-publish important news (on|off)' },
+  { command: 'scan', description: 'Scan sources now' },
+  { command: 'queue', description: 'Review drafts' },
+  { command: 'status', description: 'Bot status' },
 ];
 
 export default {

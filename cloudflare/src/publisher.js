@@ -32,12 +32,13 @@ async function sendPhoto(env, chatId, bytes, caption) {
   return data.result;
 }
 
-export async function publishItem(env, tg, channelId, item, channelUsername) {
+export async function publishItem(env, tg, channelId, item, channelUsername, includeSource = true) {
   const text = buildPostText({
     post: item.post,
     title: item.title,
     sourceLabel: item.sourceLabel || item.sourceName,
     channelUsername,
+    includeSource,
   });
   if (item.photoFileId || item.imageUrl) {
     try {

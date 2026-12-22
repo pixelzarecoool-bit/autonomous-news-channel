@@ -32,6 +32,12 @@ export const DEFAULT_SOURCES = [
   { id: 'middle-east-eye', type: 'rss', url: 'https://www.middleeasteye.net/rss', name: 'Middle East Eye', label: 'میدل ایست آی', profile: 'Middle East focused analysis - high priority', active: true },
 ];
 
+export function mergeSources(stored) {
+  if (!Array.isArray(stored)) return DEFAULT_SOURCES.map((s) => ({ ...s }));
+  const defaultsById = new Map(DEFAULT_SOURCES.map((d) => [d.id, d]));
+  return stored.map((s) => ({ ...(defaultsById.get(s.id) || {}), ...s }));
+}
+
 export const DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,
