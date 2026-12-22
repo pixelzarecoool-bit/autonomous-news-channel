@@ -1,0 +1,67 @@
+# Development
+
+Setup, testing, building and deploying the autonomous-news-channel project. Product goal and beat: [PROJECT_FA.md](PROJECT_FA.md). Design details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Prerequisites
+
+- Node.js 18+ (developed on 22)
+- A Telegram bot from **@BotFather** (token) and a Telegram channel with the bot as admin
+- For Cloudflare: a free **dash.cloudflare.com** account
+- For GitHub Actions: the repo's **Actions secrets**
+
+**Secrets policy**: bot tokens and API keys are never committed, never pasted in chat, and never stored in bot state. They live only in platform secrets: Cloudflare Worker variables, GitHub Actions secrets, or BotFather CLI access.
+
+## Tests
+
+```bash
+npm test
+```
+
+Runs `node --test` over `tests/`. Pure shared libs live in `tgcloud/lib/` and must stay free of runtime SDK imports so tests and all runtimes can use them. Add tests for every change to those libs.
+
+## Building the Cloudflare bundle
+
+```bash
+npx esbuild cloudflare/src/worker.js --bundle --format=esm --outfile=cloudflare/worker.bundle.js
+```
+
+Always rebuild `cloudflare/worker.bundle.js` after changing `cloudflare/src/` or `tgcloud/lib/` — the dashboard deploys the bundle, not the sources. Syntax-check with `node --check`.
+
+## Deploying
+
+### Cloudflare Workers (recommended, browser-only possible)
+
+1. **D1** → create database → run `cloudflare/schema.sql` in its Console.
+2. **Workers → Create → Handler Editor** → paste `cloudflare/worker.bundle.js` → Deploy.
+3. **Settings → Variables** → D1 binding named `DB` (or `DB_BINDING` — both accepted) → select the database; add secrets `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`, `GROQ_MODEL`, `GEMINI_MODEL`), and `WEBHOOK_SETUP_KEY` (any random one-time password).
+4. **Triggers → Add Cron** → `*/30 * * * *`.
+5. Open `https://<worker-url>/register?key=<WEBHOOK_SETUP_KEY>` once — sets the Telegram webhook **and** the slash command menu. Revisit after each deploy to refresh the menu.
+6. In Telegram: `/setup` → forward a channel post (auto-sets channel + `@username` signature) → `/autopublish on` → `/scan`.
+
+**CLI alternative**: `npx wrangler login`, then in `cloudflare/`: `wrangler d1 create`, `wrangler d1 execute --file schema.sql`, `wrangler secret put …`, `wrangler deploy`. `wrangler.toml` already declares the D1 binding and cron trigger.
+
+### GitHub Actions (alternative)
+
+1. Repo **Settings → Secrets and variables → Actions** → add `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`).
+2. **Settings → Actions → General → Workflow permissions** → **Read and write** (the bot commits its state to `state/state.json`).
+3. Merge, then in Telegram: `/start`, `/setup`, forward a channel post, `/autopublish on`.
+4. Scans run every 30 min; commands/approvals are polled every 10 min. Scheduled workflows can be delayed or auto-disabled on public repos after idle periods — re-enable in the Actions tab if needed.
+5. **Do not run GitHub Actions and Cloudflare simultaneously** — webhook/getUpdates conflict and duplicate posting. Disable the Actions workflows when Cloudflare is live.
+
+### Telegram Serverless (optional)
+
+If @BotFather shows **Serverless** for your bot: `npm install`, `npx tgcloud login` (CLI access token), `npx tgcloud push`, `npx tgcloud migrate`, then configure via the bot commands. Keys are set with `/addkey` in that edition.
+
+## Workflow: changes, PRs and documentation
+
+1. Create a branch `vibe/<slug>-<suffix>` from `main`.
+2. Make the change in the correct layer: pure behavior in `tgcloud/lib/`, runtime-specific code in `cloudflare/src/` or `actions/bot.js`.
+3. Run `npm test`, rebuild the bundle, `node --check` the runtime files.
+4. **Update the documentation in the same PR** — README, `docs/`, and `AGENTS.md` must stay accurate. The PR template (`.github/PULL_REQUEST_TEMPLATE.md`) has a required documentation checklist.
+5. Push and open a **draft PR**; after merge, redeploy the runtime (dashboard paste of the new bundle, or `wrangler deploy`).
+
+## Bot commands (admin only)
+
+`/start` `/help` `/setup` `/setchannel` `/setusername` `/addsource` `/sourcelist` `/deletesource` `/autopublish` `/scan` `/queue` `/status`
+
+Non-admin messages and forwards are refused. The slash command menu is registered by the Cloudflare `/register` endpoint.

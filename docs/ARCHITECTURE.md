@@ -1,0 +1,101 @@
+# Architecture
+
+Technical design of the autonomous-news-channel project (Iran Line bot). For the product goal, beat and roadmap see [PROJECT_FA.md](PROJECT_FA.md). For setup and workflows see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+## Overview
+
+The bot scans news sources, rewrites stories with an LLM in Persian, rates their importance against the Iran Line beat, and either auto-publishes them to the channel or sends them to the admin for review. Three runtimes implement the same logic:
+
+| Runtime | Trigger model | State | Status |
+|---|---|---|---|
+| **Cloudflare Workers** (`cloudflare/`) | Telegram **webhook** (instant) + **cron** scans every 30 min | **D1** database | Primary / recommended |
+| **GitHub Actions** (`actions/bot.js`) | Scheduled workflows: scan every 30 min, poll every 10 min | Git commit to `state/state.json` on `main` | Alternative (disabled when Cloudflare is live — avoids webhook/getUpdates conflict and double posting) |
+| **Telegram Serverless** (`tgcloud/handlers`, `tgcloud/tasks`) | Platform handlers + cron schedules | Platform database | Optional, if Serverless becomes available on the bot |
+
+All runtimes share the **pure library modules** in `tgcloud/lib/` so behavior (parsing, formatting, LLM routing) stays identical.
+
+## Request flows
+
+### Cloudflare — incoming message (webhook)
+
+```
+Telegram → POST https://<worker-url>/  → worker.fetch
+  → update.message        → handlers.handleMessage  (commands, forwards)
+  → update.callback_query → handlers.handleCallback (approve/reject)
+  → 200 OK immediately after handling
+```
+
+`POST /register?key=<WEBHOOK_SETUP_KEY>` (GET) performs a one-time `setWebhook` **and** `setMyCommands` (slash command menu). Revisit it after deploys to refresh both.
+
+### Cloudflare — scheduled scan (cron `*/30 * * * *`)
+
+```
+worker.scheduled → processor.scan
+  1. fetch each active RSS source → parseFeed → dedupe by guid → createItem (status=new)
+  2. take up to 5 pending items → processItem each:
+       generatePost (LLM router with fallback + model auto-discovery)
+       normalizePost (emoji line merge) → resolveImage (og:image fallback)
+       importance=high + autopublish + channel set + not a forward
+         → publishItem → status=published
+       otherwise → status=draft + notifyAdmins (approve/reject keyboard)
+       on failure → retries++, status=failed after maxRetries
+  3. store last_scan stats in settings
+```
+
+### GitHub Actions
+
+Same `scan`/`processItem` logic in `actions/bot.js`, with JSON state in `state/state.json` auto-committed to `main` after each run (requires Actions workflow permissions **Read and write**).
+
+## Module map
+
+```
+tgcloud/lib/                  Pure shared modules — no runtime SDK imports, unit tested
+  config.js                   Providers, DEFAULT_SOURCES (labels + profiles), DEFAULTS
+  rss.js                      RSS/Atom parser, image extraction, cleanUrl, itemGuid, hashText
+  format.js                   SYSTEM_PROMPT, buildPrompt, buildPostText, approvalKeyboard
+  llm.js                      LLM router: fallback across providers + 404 model auto-discovery
+  text.js                     directionSafe, sanitizeHtml, normalizePost
+  settings.js / admin.js / publisher.js   SDK-bound helpers (Serverless edition only)
+
+cloudflare/src/               Cloudflare Worker runtime (primary)
+  worker.js                   fetch (webhook + /register) and scheduled (scan) entry points
+  store.js                    D1-backed settings/items store
+  telegram.js                 Bot API client (defaults parse_mode=HTML for sends)
+  processor.js                scan + processItem + og:image resolution
+  handlers.js                 message/callback handlers (admin-only)
+  publisher.js                channel publishing (photo or text, no source links)
+  channel.js                  channel setup + username resolution (getChat)
+
+actions/bot.js                GitHub Actions runtime (scan | poll | publish CLI)
+
+tgcloud/handlers, tasks, schema.js, endpoints   Telegram Serverless edition
+```
+
+`cloudflare/worker.bundle.js` is the **single-file bundle** produced from `cloudflare/src/worker.js` with esbuild — paste it into the Cloudflare dashboard editor for browser-only deploys.
+
+## Data model
+
+**Cloudflare (D1)** — `cloudflare/schema.sql`:
+- `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `auto_publish`, `last_scan`.
+- `items(id INTEGER PK, guid TEXT UNIQUE, data TEXT)` — `data` is the full item JSON (source, title, url, content, post, status, retries, imageUrl, photoFileId, importance, …). Status flow: `new → draft|published|rejected|failed`.
+
+**GitHub Actions** — the same shape serialized into `state/state.json`.
+
+**Deduplication**: `guid` = feed `guid` → else `link` → else `sourceId:hash(title)`; forwards use `fwd:hash(origin)`.
+
+## Key design decisions
+
+- **HTML formatting, not markdown**: Telegram doesn't render `**`. The AI emits only `<b>` for the headline; `sanitizeHtml` escapes all other `& < >` and restores only `<b>`; every send uses `parse_mode: HTML`.
+- **No source links in posts**: sources appear only as minimal `منبع: <label>` text; tracking params are stripped by `cleanUrl`; the URL is used internally for dedup and image lookup only.
+- **Channel signature**: `@channel` is appended to every post; auto-detected with `getChat` on channel setup and re-resolved at publish time if missing (`resolveChannelUsername`).
+- **RTL safety**: `directionSafe` wraps Latin/digit runs in Unicode isolates (LRI/PDI) while skipping HTML tags and entities, so Persian/English never render jumbled.
+- **Emoji normalization**: `normalizePost` merges an emoji-only first line into the headline; the prompt caps emojis at 1–3 inline.
+- **Importance = beat**: the prompt defines `high` strictly as Iran / Middle East / USA / Israel war-security-politics-economy news; each source carries a `profile` (and Persian `label`) fed to the model, so state Iranian outlets and tech feeds are steered away from auto-publish.
+- **Images**: feed extraction (`<img>`, `media:thumbnail/content`, image enclosures) plus best-effort `og:image`/`twitter:image` lookup on the article page; posts are sent via `sendPhoto` when bytes are available, else text.
+- **Admin-only**: non-admin messages and forwards are refused; one-time `/setup` bootstrap before the first admin exists. Callbacks are admin-checked too.
+- **Secrets never in code or chat**: bot token and LLM keys live only in platform secrets (Cloudflare / GitHub Actions / BotFather CLI token).
+- **LLM resilience**: providers are tried in order (fallback); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL` override defaults.
+
+## Testing
+
+`npm test` runs `node:test` suites in `tests/` covering the pure libs: RSS/Atom parsing, entity decoding, image extraction, `cleanUrl`, dedup guids, prompt/post formatting, `directionSafe`/`sanitizeHtml`/`normalizePost`, LLM fallback and model discovery, publish-decision logic and state roundtrip. Runtime modules (D1/Telegram bound) are syntax-checked and verified live after deploy via Worker logs.
