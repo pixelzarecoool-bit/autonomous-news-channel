@@ -66,4 +66,4 @@ If @BotFather shows **Serverless** for your bot: `npm install`, `npx tgcloud log
 
 `/setusername` without arguments shows the current signature (`off` clears it). `/source on|off` toggles the `منبع:` label in posts for debugging or restyling.
 
-Non-admin messages and forwards are refused. The slash command menu is registered by the Cloudflare `/register` endpoint.
+Non-admin messages and forwards are refused. The slash command menu is registered by the Cloudflare `/register` endpoint. **Bot interactions (replies, command menu, admin DMs) are in English; channel posts remain Persian.**

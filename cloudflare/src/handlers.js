@@ -5,21 +5,22 @@ import { publishItem } from './publisher.js';
 import { processItem, scan } from './processor.js';
 import { setChannel, resolveChannelUsername } from './channel.js';
 
-const HELP = `🗞 ایران لاین | Iran Line News
+const HELP = `🗞 Iran Line — admin commands:
 
-دستورهای مدیر / Admin commands:
-/setup — راه‌اندازی اولیه
-(یا یک پست از کانال خودتان را برای ربات فوروارد کنید تا کانال تنظیم شود)
-/setchannel <chat_id> — تنظیم کانال مقصد
-/addsource <rss_url> [نام] — افزودن منبع RSS
-/sourcelist — لیست منابع
-/deletesource <id> — حذف منبع
-/autopublish <on|off> — انتشار خودکار اخبار مهم
-/scan — اجرای فوری اسکن
-/queue — صف پیش‌نویس‌ها
-/status — وضعیت ربات
+/setup — bootstrap admin
+(or forward a post from your channel to auto-set it)
+/setchannel <chat_id> — set destination channel
+/setusername <@username|off> — channel signature (no args shows current)
+/source <on|off> — show/hide source label in posts
+/addsource <rss_url> [name] — add RSS source
+/sourcelist — list sources
+/deletesource <id> — delete source
+/autopublish <on|off> — auto-publish important news
+/scan — scan sources now
+/queue — review drafts
+/status — bot status
 
-کلیدهای API فقط از طریق Cloudflare Secrets تنظیم می‌شوند.`;
+API keys are set only via platform secrets, never in chat.`;
 
 async function reply(tg, chatId, text, extra = {}) {
   return tg('sendMessage', { chat_id: chatId, text: directionSafe(sanitizeHtml(text)), ...extra });
@@ -36,9 +37,9 @@ export async function handleMessage(store, tg, env, message) {
   const isBootstrap = command === '/setup' && adminIds.length === 0;
   if (!admin && !isBootstrap) {
     if (command === '/start' || command === '/help') {
-      return reply(tg, message.chat.id, '🔒 این ربات خصوصی است / This bot is private.\nفقط مدیر کانال می‌تواند از آن استفاده کند.');
+      return reply(tg, message.chat.id, '🔒 This bot is private. Only the channel admin can use it.');
     }
-    return reply(tg, message.chat.id, '⛔ دسترسی مجاز نیست. این ربات فقط برای مدیر کانال است. / Access denied — admin only.');
+    return reply(tg, message.chat.id, '⛔ Access denied — admin only.');
   }
 
   if (command === '/start' || command === '/help') return reply(tg, message.chat.id, HELP);
@@ -46,12 +47,12 @@ export async function handleMessage(store, tg, env, message) {
   if (command === '/setup') {
     if (adminIds.length === 0) {
       await store.setSetting('admin_ids', [fromId]);
-      await reply(tg, message.chat.id, `✅ شما به‌عنوان مدیر تنظیم شدید (id: ${fromId}).\n\nحالا یک پست از کانال خودتان را فوروارد کنید، سپس /autopublish on`);
+      await reply(tg, message.chat.id, `✅ You are now the admin (id: ${fromId}).\n\nNext: forward a post from your channel to set it, then /autopublish on`);
     } else if (admin) {
       const channelId = await store.getSetting('channel_id', null);
-      await reply(tg, message.chat.id, `مدیر تأیید شد. کانال: ${channelId ?? 'تنظیم نشده'} | منابع: ${(await store.getSources()).length}`);
+      await reply(tg, message.chat.id, `Admin confirmed. Channel: ${channelId ?? 'not set'} | Sources: ${(await store.getSources()).length}`);
     } else {
-      await reply(tg, message.chat.id, '⛔ ربات قبلاً راه‌اندازی شده است.');
+      await reply(tg, message.chat.id, '⛔ This bot has already been set up.');
     }
     return;
   }
@@ -63,14 +64,14 @@ export async function handleMessage(store, tg, env, message) {
     const sources = await store.getSources();
     const channelId = await store.getSetting('channel_id', null);
     const autoPublish = await store.getSetting('auto_publish', false);
-    return reply(tg, message.chat.id, `📊 وضعیت ربات
+    return reply(tg, message.chat.id, `📊 Bot status
 
-مدیران: ${adminIds.length}
-کانال مقصد: ${channelId ?? '❌ تنظیم نشده'}
-منابع RSS: ${sources.length} (${sources.filter((s) => s.active !== false).length} فعال)
-انتشار خودکار: ${autoPublish ? '✅ فعال' : '⏸ غیرفعال'}
-جدید: ${count('new')} | پیش‌نویس: ${count('draft')} | منتشرشده: ${count('published')}
-آخرین اسکن: ${last ? `${last.time} — جدید: ${last.inserted}, خطاها: ${last.errors.length}` : 'هنوز اجرا نشده'}`);
+Admins: ${adminIds.length}
+Destination channel: ${channelId ?? '❌ not set'}
+RSS sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
+Auto-publish: ${autoPublish ? '✅ on' : '⏸ off'}
+New: ${count('new')} | Drafts: ${count('draft')} | Published: ${count('published')}
+Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.errors.length}` : 'not run yet'}`);
   }
 
   const origin = message.forward_origin;
@@ -78,11 +79,11 @@ export async function handleMessage(store, tg, env, message) {
     const channelId = await store.getSetting('channel_id', null);
     if (channelId === null) {
       await setChannel(store, tg, origin.chat.id);
-      await reply(tg, message.chat.id, `✅ کانال مقصد تنظیم شد: ${origin.chat.id}`);
+      await reply(tg, message.chat.id, `✅ Destination channel set: ${origin.chat.id}`);
     } else if (channelId === origin.chat.id) {
-      await reply(tg, message.chat.id, `این کانال همین حالا تنظیم شده است: ${channelId}`);
+      await reply(tg, message.chat.id, `This channel is already set: ${channelId}`);
     } else {
-      await reply(tg, message.chat.id, `کانال فعلی: ${channelId}\nبرای تغییر: /setchannel ${origin.chat.id}`);
+      await reply(tg, message.chat.id, `Current channel: ${channelId}\nTo change: /setchannel ${origin.chat.id}`);
     }
     return;
   }
@@ -91,11 +92,11 @@ export async function handleMessage(store, tg, env, message) {
     const text = message.text || message.caption || '';
     const hasPhoto = Array.isArray(message.photo) && message.photo.length > 0;
     if (!text.trim()) {
-      return reply(tg, message.chat.id, hasPhoto ? 'لطفاً برای عکس، کپشن یا متن خبر را هم فوروارد کنید.' : 'لطفاً پست‌های متنی را فوروارد کنید.');
+      return reply(tg, message.chat.id, hasPhoto ? 'Please forward the photo together with its caption or news text.' : 'Please forward text posts.');
     }
     const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? 'unknown'}:${origin.message_id ?? message.message_id}`;
     const guid = `fwd:${hashText(originKey)}`;
-    if (await store.getItemByGuid(guid)) return reply(tg, message.chat.id, '🔁 این پست قبلاً ثبت شده بود.');
+    if (await store.getItemByGuid(guid)) return reply(tg, message.chat.id, '🔁 This post was already registered.');
     const item = await store.createItem({
       guid,
       sourceId: 'forward',
@@ -110,88 +111,88 @@ export async function handleMessage(store, tg, env, message) {
       createdAt: new Date().toISOString(),
     });
     await processItem(store, tg, env, item);
-    return reply(tg, message.chat.id, '📥 دریافت شد و پردازش شد. نتیجه در /queue یا کانال می‌آید.');
+    return reply(tg, message.chat.id, '📥 Received and processed. Result will appear in /queue or the channel.');
   }
 
   const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
   if (adminCommands.includes(command)) {
-    if (!admin) return reply(tg, message.chat.id, '⛔ این دستور فقط برای مدیر ربات است.');
+    if (!admin) return reply(tg, message.chat.id, '⛔ Access denied — admin only.');
     switch (command) {
       case '/setchannel': {
         const id = Number(args[0]);
-        if (!Number.isInteger(id)) return reply(tg, message.chat.id, 'کاربرد: /setchannel <chat_id>');
+        if (!Number.isInteger(id)) return reply(tg, message.chat.id, 'Usage: /setchannel <chat_id>');
         await setChannel(store, tg, id);
-        return reply(tg, message.chat.id, `✅ کانال مقصد تنظیم شد: ${id}`);
+        return reply(tg, message.chat.id, `✅ Destination channel set: ${id}`);
       }
       case '/setusername': {
         const current = await store.getSetting('channel_username', null);
         if (!args[0]) {
-          return reply(tg, message.chat.id, `امضای فعلی: ${current ?? 'تنظیم نشده'}\nکاربرد: /setusername @username یا /setusername off`);
+          return reply(tg, message.chat.id, `Current signature: ${current ?? 'not set'}\nUsage: /setusername @username or /setusername off`);
         }
         if (args[0].toLowerCase() === 'off') {
           await store.setSetting('channel_username', null);
-          return reply(tg, message.chat.id, '✅ امضای کانال پاک شد.');
+          return reply(tg, message.chat.id, '✅ Channel signature cleared.');
         }
         const username = args[0].startsWith('@') ? args[0] : `@${args[0]}`;
         await store.setSetting('channel_username', username);
-        return reply(tg, message.chat.id, `✅ امضای کانال تنظیم شد: ${username}`);
+        return reply(tg, message.chat.id, `✅ Channel signature set: ${username}`);
       }
       case '/source': {
         const current = await store.getSetting('show_source', true);
         const mode = (args[0] || '').toLowerCase();
         if (!['on', 'off'].includes(mode)) {
-          return reply(tg, message.chat.id, `وضعیت نمایش منبع: ${current ? 'روشن' : 'خاموش'}\nکاربرد: /source <on|off>`);
+          return reply(tg, message.chat.id, `Source label is currently: ${current ? 'ON' : 'OFF'}\nUsage: /source <on|off>`);
         }
         await store.setSetting('show_source', mode === 'on');
-        return reply(tg, message.chat.id, mode === 'on' ? '✅ نام منبع در پست‌ها نمایش داده می‌شود.' : '⏸ نام منبع در پست‌ها مخفی شد.');
+        return reply(tg, message.chat.id, mode === 'on' ? '✅ Source label will be shown in posts.' : '⏸ Source label hidden in posts.');
       }
       case '/addsource': {
         const url = args[0];
-        if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, 'کاربرد: /addsource <rss_url> [نام]');
+        if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, 'Usage: /addsource <rss_url> [name]');
         const sources = await store.getSources();
-        if (sources.some((s) => s.url === url)) return reply(tg, message.chat.id, 'این منبع قبلاً اضافه شده است.');
+        if (sources.some((s) => s.url === url)) return reply(tg, message.chat.id, 'This source was already added.');
         const name = args.slice(1).join(' ') || new URL(url).hostname;
         sources.push({ id: hashText(url), type: 'rss', url, name, active: true });
         await store.setSources(sources);
-        return reply(tg, message.chat.id, `✅ منبع اضافه شد: ${name}`);
+        return reply(tg, message.chat.id, `✅ Source added: ${name}`);
       }
       case '/sourcelist': {
         const sources = await store.getSources();
-        if (sources.length === 0) return reply(tg, message.chat.id, 'هنوز منبعی اضافه نشده.');
+        if (sources.length === 0) return reply(tg, message.chat.id, 'No sources added yet.');
         const lines = sources.map((s, i) => `${i + 1}. ${s.active !== false ? '✅' : '⛔'} ${s.name}\n   id: ${s.id}\n   ${s.url}`);
-        return reply(tg, message.chat.id, `منابع (${sources.length}):\n\n${lines.join('\n\n')}`);
+        return reply(tg, message.chat.id, `Sources (${sources.length}):\n\n${lines.join('\n\n')}`);
       }
       case '/deletesource': {
         const sources = await store.getSources();
         const next = sources.filter((s) => s.id !== args[0]);
-        if (next.length === sources.length) return reply(tg, message.chat.id, 'منبعی با این id پیدا نشد. /sourcelist را ببینید.');
+        if (next.length === sources.length) return reply(tg, message.chat.id, 'No source with that id found. Check /sourcelist.');
         await store.setSources(next);
-        return reply(tg, message.chat.id, '✅ منبع حذف شد.');
+        return reply(tg, message.chat.id, '✅ Source deleted.');
       }
       case '/autopublish': {
         const mode = (args[0] || '').toLowerCase();
-        if (!['on', 'off'].includes(mode)) return reply(tg, message.chat.id, 'کاربرد: /autopublish <on|off>');
+        if (!['on', 'off'].includes(mode)) return reply(tg, message.chat.id, 'Usage: /autopublish <on|off>');
         await store.setSetting('auto_publish', mode === 'on');
         return reply(tg, message.chat.id, mode === 'on'
-          ? '✅ انتشار خودکار فعال شد. اخبار مهم مستقیم منتشر می‌شوند؛ بقیه برای تأیید شما می‌آیند.'
-          : '⏸ انتشار خودکار غیرفعال شد. همه پیش‌نویس‌ها برای تأیید شما می‌آیند.');
+          ? '✅ Auto-publish ON. Important beat-matching news posts directly; the rest waits for your review.'
+          : '⏸ Auto-publish OFF. All drafts wait for your review.');
       }
       case '/scan': {
         const stats = await scan(store, tg, env);
-        return reply(tg, message.chat.id, `✅ اسکن انجام شد: ${stats.inserted} خبر جدید، ${stats.processed} پردازش‌شده، ${stats.errors.length} خطا.`);
+        return reply(tg, message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
       }
       case '/queue': {
         const drafts = (await store.listItems()).filter((i) => i.status === 'draft').sort((a, b) => b.id - a.id).slice(0, 5);
-        if (drafts.length === 0) return reply(tg, message.chat.id, '📭 صف پیش‌نویس خالی است.');
+        if (drafts.length === 0) return reply(tg, message.chat.id, '📭 Draft queue is empty.');
         for (const item of drafts) {
-          await reply(tg, message.chat.id, `📝 پیش‌نویس #${item.id} — ${item.title}\n\n${item.post || ''}`, { reply_markup: approvalKeyboard(item.id) });
+          await reply(tg, message.chat.id, `📝 Draft #${item.id} — ${item.title}\n\n${item.post || ''}`, { reply_markup: approvalKeyboard(item.id) });
         }
         return;
       }
     }
   }
 
-  return reply(tg, message.chat.id, `دستور شناخته نشد.\n${HELP}`);
+  return reply(tg, message.chat.id, `Unknown command.\n${HELP}`);
 }
 
 export async function handleCallback(store, tg, env, query) {
@@ -206,11 +207,11 @@ export async function handleCallback(store, tg, env, query) {
   if (action === 'reject') {
     item.status = 'rejected';
     await store.updateItem(item);
-    return answer(`❌ پیش‌نویس #${itemId} رد شد`);
+    return answer(`❌ Draft #${itemId} rejected`);
   }
-  if (item.status === 'published') return answer('✅ این خبر قبلاً منتشر شده است.');
+  if (item.status === 'published') return answer('✅ This news was already published.');
   const channelId = await store.getSetting('channel_id', null);
-  if (channelId === null) return answer('❌ ابتدا کانال را تنظیم کنید');
+  if (channelId === null) return answer('❌ Set the channel first (/setchannel)');
   const channelUsername = await resolveChannelUsername(store, tg, channelId);
   const includeSource = await store.getSetting('show_source', true);
   try {
@@ -218,8 +219,8 @@ export async function handleCallback(store, tg, env, query) {
     item.status = 'published';
     item.publishedAt = new Date().toISOString();
     await store.updateItem(item);
-    await answer(`✅ پیش‌نویس #${itemId} در کانال منتشر شد`);
+    await answer(`✅ Draft #${itemId} published to the channel`);
   } catch (e) {
-    await answer(`❌ انتشار ناموفق: ${String(e.message || e).slice(0, 180)}`);
+    await answer(`❌ Publish failed: ${String(e.message || e).slice(0, 180)}`);
   }
 }

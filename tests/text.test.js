@@ -11,6 +11,11 @@ test('directionSafe leaves pure Persian text unchanged', () => {
   assert.equal(directionSafe(fa), fa);
 });
 
+test('directionSafe leaves pure English text unchanged', () => {
+  const en = 'Hello @IranLineNews — status OK';
+  assert.equal(directionSafe(en), en);
+});
+
 test('directionSafe isolates Latin and digit runs', () => {
   const out = directionSafe('مدل openai/gpt-oss-120b استفاده شد');
   assert.ok(out.includes(`${LRI}openai/gpt-oss-120b${PDI}`));

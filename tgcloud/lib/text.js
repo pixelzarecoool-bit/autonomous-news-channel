@@ -4,8 +4,11 @@ const SKIP_RE = /(<[^>]+>|&[a-zA-Z][a-zA-Z0-9]*;)/g;
 const LATIN_RE = /[A-Za-z0-9][A-Za-z0-9@._:+\-/%#]*/g;
 const EMOJI_ONLY_RE = /^[\p{Extended_Pictographic}\p{Regional_Indicator}\uFE0F\u200D\s]+$/u;
 
+const RTL_RE = /[\u0600-\u06FF]/;
+
 export function directionSafe(text) {
   if (typeof text !== 'string' || text.length === 0) return text;
+  if (!RTL_RE.test(text)) return text;
   return text
     .split(SKIP_RE)
     .map((part) => (part.startsWith('<') || part.startsWith('&') ? part : part.replace(LATIN_RE, (m) => `${LRI}${m}${PDI}`)))

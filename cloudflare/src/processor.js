@@ -78,8 +78,8 @@ export async function processItem(store, tg, env, item) {
       item.publishedAt = new Date().toISOString();
     } else {
       item.status = 'draft';
-      const reason = item.sourceId === 'forward' ? 'فوروارد شما' : `اهمیت: ${importance === 'high' ? 'زیاد' : 'کم'}`;
-      await notifyAdmins(store, tg, `📝 پیش‌نویس جدید #${item.id} (${reason})\n\n${item.post}`, approvalKeyboard(item.id));
+      const reason = item.sourceId === 'forward' ? 'Your forward' : `Importance: ${importance}`;
+      await notifyAdmins(store, tg, `📝 New draft #${item.id} (${reason})\n\n${item.post}`, approvalKeyboard(item.id));
     }
   } catch (e) {
     item.retries = (item.retries || 0) + 1;
