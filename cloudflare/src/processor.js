@@ -1,7 +1,7 @@
-import { parseFeed, itemGuid } from '../../tgcloud/lib/rss.js';
+import { parseFeed, itemGuid, cleanUrl } from '../../tgcloud/lib/rss.js';
 import { generatePost } from '../../tgcloud/lib/llm.js';
 import { approvalKeyboard } from '../../tgcloud/lib/format.js';
-import { directionSafe } from '../../tgcloud/lib/text.js';
+import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
 import { publishItem } from './publisher.js';
 
@@ -16,7 +16,7 @@ async function notifyAdmins(store, tg, text, replyMarkup) {
   const adminIds = await store.getSetting('admin_ids', []);
   for (const id of adminIds) {
     try {
-      await tg('sendMessage', { chat_id: id, text: directionSafe(text), reply_markup: replyMarkup });
+      await tg('sendMessage', { chat_id: id, text: directionSafe(sanitizeHtml(text)), reply_markup: replyMarkup });
     } catch (e) {
       console.warn('notifyAdmins failed', { chatId: id, error: e.message });
     }
@@ -44,9 +44,10 @@ export async function processItem(store, tg, env, item) {
     item.importance = importance;
     item.error = null;
     const channelId = await store.getSetting('channel_id', null);
+    const channelUsername = await store.getSetting('channel_username', null);
     const autoPublish = await store.getSetting('auto_publish', DEFAULTS.autoPublish);
     if (shouldPublishDirectly({ item, autoPublish, channelId })) {
-      await publishItem(env, tg, channelId, item);
+      await publishItem(env, tg, channelId, item, channelUsername);
       item.status = 'published';
       item.publishedAt = new Date().toISOString();
     } else {
@@ -81,7 +82,7 @@ export async function scan(store, tg, env) {
           sourceId: source.id,
           sourceName: source.name,
           title: (feedItem.title || '(untitled)').slice(0, 500),
-          url: feedItem.link || null,
+          url: cleanUrl(feedItem.link),
           content: feedItem.content || '',
           imageUrl: feedItem.image || null,
           status: 'new',

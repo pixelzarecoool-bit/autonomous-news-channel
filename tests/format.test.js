@@ -11,11 +11,11 @@ test('buildPrompt embeds title, content and source', () => {
   assert.ok(prompt.includes('Src'));
 });
 
-test('buildPostText appends attribution and link', () => {
-  const text = buildPostText({ post: 'متن تولیدشده', title: 'T', url: 'https://x.test/1', sourceName: 'خبرگزاری' });
-  assert.ok(text.startsWith('متن تولیدشده'));
-  assert.ok(text.includes('منبع: خبرگزاری'));
-  assert.ok(text.includes('https://x.test/1'));
+test('buildPostText adds channel signature and omits raw source link', () => {
+  const text = buildPostText({ post: 'متن تولیدشده', title: 'T', channelUsername: '@IranLineNews' });
+  assert.ok(text.includes('متن تولیدشده'));
+  assert.ok(text.includes('IranLineNews'));
+  assert.ok(!text.includes('http'));
 });
 
 test('buildPostText falls back to title without post', () => {

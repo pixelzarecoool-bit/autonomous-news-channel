@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { directionSafe } from '../tgcloud/lib/text.js';
+import { directionSafe, sanitizeHtml } from '../tgcloud/lib/text.js';
 import { buildPostText } from '../tgcloud/lib/format.js';
 
 const LRI = '\u2066';
@@ -28,9 +28,21 @@ test('directionSafe handles empty and non-string input', () => {
   assert.equal(directionSafe(null), null);
 });
 
-test('buildPostText returns direction-safe output', () => {
-  const text = buildPostText({ post: 'تیتر خبر با Groq', title: 'T', url: 'https://x.test/1', sourceName: 'BBC Persian' });
+test('buildPostText returns direction-safe output with channel signature', () => {
+  const text = buildPostText({ post: 'تیتر خبر با Groq', title: 'T', channelUsername: '@IranLineNews' });
   assert.ok(text.includes(`${LRI}Groq${PDI}`));
-  assert.ok(text.includes(`${LRI}https://x.test/1${PDI}`));
-  assert.ok(text.includes(`${LRI}BBC${PDI} ${LRI}Persian${PDI}`));
+  assert.ok(text.includes('IranLineNews'));
+  assert.ok(!text.includes('http'));
+});
+
+test('sanitizeHtml escapes stray html but keeps b tags', () => {
+  assert.equal(sanitizeHtml('a < b & c <b>bold</b> <script>'), 'a &lt; b &amp; c <b>bold</b> &lt;script&gt;');
+});
+
+test('directionSafe preserves html tags and entities', () => {
+  const out = directionSafe('<b>خبر BBC</b> &amp; متن');
+  assert.ok(out.includes('<b>'));
+  assert.ok(out.includes('</b>'));
+  assert.ok(out.includes('&amp;'));
+  assert.ok(out.includes(`${LRI}BBC${PDI}`));
 });

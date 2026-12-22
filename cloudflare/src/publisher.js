@@ -25,6 +25,7 @@ async function sendPhoto(env, chatId, bytes, caption, replyMarkup) {
   form.append('chat_id', String(chatId));
   form.append('photo', new Blob([bytes], { type: 'image/jpeg' }), 'photo.jpg');
   form.append('caption', caption.slice(0, 1000));
+  form.append('parse_mode', 'HTML');
   if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
   const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: 'POST', body: form });
   const data = await res.json();
@@ -32,8 +33,8 @@ async function sendPhoto(env, chatId, bytes, caption, replyMarkup) {
   return data.result;
 }
 
-export async function publishItem(env, tg, channelId, item) {
-  const text = buildPostText({ post: item.post, title: item.title, url: item.url, sourceName: item.sourceName });
+export async function publishItem(env, tg, channelId, item, channelUsername) {
+  const text = buildPostText({ post: item.post, title: item.title, channelUsername });
   const replyMarkup = postKeyboard(item.url);
   if (item.photoFileId || item.imageUrl) {
     try {

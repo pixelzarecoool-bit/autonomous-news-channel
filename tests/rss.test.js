@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseFeed, stripHtml, decodeEntities, hashText, itemGuid } from '../tgcloud/lib/rss.js';
+import { parseFeed, stripHtml, decodeEntities, hashText, itemGuid, cleanUrl } from '../tgcloud/lib/rss.js';
 
 const RSS_SAMPLE = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Test</title>
@@ -79,4 +79,17 @@ test('extracts the first image url from item content', () => {
   const items = parseFeed(xml);
   assert.equal(items[0].image, 'https://e.test/pic.jpg');
   assert.ok(!items[0].content.includes('<img'));
+});
+
+test('extracts images from media thumbnail and enclosure tags', () => {
+  const xml = `<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel><item><title>A</title><link>https://e.test/1</link><media:thumbnail url="https://e.test/thumb.jpg"/></item><item><title>B</title><link>https://e.test/2</link><enclosure url="https://e.test/pic.png" type="image/png"/></item></channel></rss>`;
+  const items = parseFeed(xml);
+  assert.equal(items[0].image, 'https://e.test/thumb.jpg');
+  assert.equal(items[1].image, 'https://e.test/pic.png');
+});
+
+test('cleanUrl strips tracking parameters', () => {
+  assert.equal(cleanUrl('https://www.bbc.com/persian/articles/abc?at_medium=RSS&at_campaign=rss'), 'https://www.bbc.com/persian/articles/abc');
+  assert.equal(cleanUrl('https://x.test/a?utm_source=x&id=5'), 'https://x.test/a?id=5');
+  assert.equal(cleanUrl(null), null);
 });

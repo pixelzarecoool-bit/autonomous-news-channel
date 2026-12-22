@@ -95,6 +95,9 @@ function createTelegram(env) {
   const token = env.TELEGRAM_BOT_TOKEN;
   async function tg(method, params = {}) {
     if (!token) throw new Error("TELEGRAM_BOT_TOKEN secret is not set");
+    if ((method === "sendMessage" || method === "sendPhoto") && !params.parse_mode) {
+      params = { ...params, parse_mode: "HTML" };
+    }
     const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -132,6 +135,35 @@ function firstAttr(block, tagName, attrName) {
   }
   return "";
 }
+function extractImage(block, rawContent) {
+  const candidates = [];
+  const imgMatch = rawContent.match(/<img[^>]+src=["']([^"']+)["']/i);
+  if (imgMatch) candidates.push(imgMatch[1]);
+  const mediaMatch = block.match(/<media:(?:thumbnail|content)\b[^>]*?\burl=["']([^"']+)["']/i);
+  if (mediaMatch) candidates.push(mediaMatch[1]);
+  const encMatch = block.match(/<enclosure\b[^>]*>/i);
+  if (encMatch) {
+    const urlMatch = encMatch[0].match(/url=["']([^"']+)["']/i);
+    const typeMatch = encMatch[0].match(/type=["']([^"']*)["']/i);
+    if (urlMatch && (typeMatch ? /image/i.test(typeMatch[1]) : /\.(jpe?g|png|webp|gif)/i.test(urlMatch[1]))) {
+      candidates.push(urlMatch[1]);
+    }
+  }
+  return candidates.length > 0 ? decodeEntities(candidates[0]) : "";
+}
+var TRACKING_PARAM_RE = /^(utm_|at_medium|at_campaign|at_source|fbclid|gclid)/i;
+function cleanUrl(url) {
+  if (!url) return url;
+  try {
+    const parsed = new URL(url);
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (TRACKING_PARAM_RE.test(key)) parsed.searchParams.delete(key);
+    }
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
 function parseItem(block, isAtom) {
   const title = stripHtml(tag(block, "title"));
   let link = "";
@@ -142,8 +174,7 @@ function parseItem(block, isAtom) {
     if (!link && block.includes("<link")) link = firstAttr(block, "link", "href");
   }
   const rawContent = tag(block, "content:encoded") || tag(block, "content") || tag(block, "description") || tag(block, "summary");
-  const imageMatch = rawContent.match(/<img[^>]+src=["']([^"']+)["']/i);
-  const image = imageMatch ? decodeEntities(imageMatch[1]) : "";
+  const image = extractImage(block, rawContent);
   const guid = tag(block, "guid") || tag(block, "id");
   const published = tag(block, "pubDate") || tag(block, "published") || tag(block, "updated") || tag(block, "date");
   return {
@@ -185,22 +216,29 @@ function itemGuid(item, sourceId) {
 // tgcloud/lib/text.js
 var LRI = "\u2066";
 var PDI = "\u2069";
+var SKIP_RE = /(<[^>]+>|&[a-zA-Z][a-zA-Z0-9]*;)/g;
+var LATIN_RE = /[A-Za-z0-9][A-Za-z0-9@._:+\-/%#]*/g;
 function directionSafe(text) {
   if (typeof text !== "string" || text.length === 0) return text;
-  return text.replace(/[A-Za-z0-9][A-Za-z0-9@._:+\-/%#]*/g, (match) => `${LRI}${match}${PDI}`);
+  return text.split(SKIP_RE).map((part) => part.startsWith("<") || part.startsWith("&") ? part : part.replace(LATIN_RE, (m) => `${LRI}${m}${PDI}`)).join("");
+}
+function sanitizeHtml(text) {
+  if (typeof text !== "string" || text.length === 0) return text;
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/&lt;b&gt;/g, "<b>").replace(/&lt;\/b&gt;/g, "</b>");
 }
 
 // tgcloud/lib/format.js
-var SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for a Telegram news channel.
+var SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for a popular Telegram news channel.
 Rules:
-- Write in natural, fluent Persian.
-- Start with a catchy but accurate headline in bold (use **text**).
-- Then write a short lead of 2-4 sentences summarizing the news.
+- Write in natural, fluent, engaging Persian.
+- Start the post with 1-3 relevant emojis or flags that match the news (for example \u{1F1FA}\u{1F1F8}\u{1F4A5}\u{1F1EE}\u{1F1F7} for a US-Iran conflict, \u{1F6A8} for breaking news, \u{1F1FE}\u{1F1EA} for Yemen news). Keep it tasteful.
+- First line: a catchy but accurate headline in bold using HTML tags <b>...</b>. Use <b> ONLY for the headline \u2014 no other HTML tags, no markdown **.
+- Then a short lead of 1-3 sentences.
+- For major news, add 1-2 short paragraphs with the key details and a brief analytical note about why it matters. For minor news, keep it to 1-2 sentences total.
+- Write in plain paragraphs, no bullet lists.
 - Preserve all facts: names, numbers, dates, places. Never invent facts.
 - Keep proper nouns, brand names and technical terms in their original language when needed.
-- Do not add commentary or opinions.
-- Do not include any source link in your answer; the bot adds it separately.
-- First decide IMPORTANCE: "high" only for major news with broad audience interest (war, politics, economy, big international events, major Iran news). "low" for routine, local, minor or already-widely-covered items.
+- Do NOT include any source link, source name, or channel signature in your answer \u2014 the bot adds those separately.
 - Return ONLY in this exact format, nothing else:
 IMPORTANCE: high|low
 POST:
@@ -215,14 +253,12 @@ function buildPrompt(item) {
 Content:
 ${item.content || "(no content provided)"}`;
 }
-function buildPostText({ post, title, url, sourceName }) {
-  const body = post || title || "";
-  const sourceLine = sourceName ? `\u{1F4F0} \u0645\u0646\u0628\u0639: ${sourceName}` : "\u{1F4F0} \u0645\u0646\u0628\u0639";
-  const linkLine = url ? `
-\u{1F517} ${url}` : "";
-  return directionSafe(`${body}
+function buildPostText({ post, title, channelUsername }) {
+  const body = sanitizeHtml(post || title || "");
+  const signature = channelUsername ? `
 
-${sourceLine}${linkLine}`);
+${channelUsername}` : "";
+  return directionSafe(`${body}${signature}`);
 }
 function postKeyboard(url) {
   if (!url) return void 0;
@@ -263,14 +299,15 @@ async function sendPhoto(env, chatId, bytes, caption, replyMarkup) {
   form.append("chat_id", String(chatId));
   form.append("photo", new Blob([bytes], { type: "image/jpeg" }), "photo.jpg");
   form.append("caption", caption.slice(0, 1e3));
+  form.append("parse_mode", "HTML");
   if (replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
   const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: "POST", body: form });
   const data = await res.json();
   if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
   return data.result;
 }
-async function publishItem(env, tg, channelId, item) {
-  const text = buildPostText({ post: item.post, title: item.title, url: item.url, sourceName: item.sourceName });
+async function publishItem(env, tg, channelId, item, channelUsername) {
+  const text = buildPostText({ post: item.post, title: item.title, channelUsername });
   const replyMarkup = postKeyboard(item.url);
   if (item.photoFileId || item.imageUrl) {
     try {
@@ -367,7 +404,7 @@ async function notifyAdmins(store, tg, text, replyMarkup) {
   const adminIds = await store.getSetting("admin_ids", []);
   for (const id of adminIds) {
     try {
-      await tg("sendMessage", { chat_id: id, text: directionSafe(text), reply_markup: replyMarkup });
+      await tg("sendMessage", { chat_id: id, text: directionSafe(sanitizeHtml(text)), reply_markup: replyMarkup });
     } catch (e) {
       console.warn("notifyAdmins failed", { chatId: id, error: e.message });
     }
@@ -393,9 +430,10 @@ async function processItem(store, tg, env, item) {
     item.importance = importance;
     item.error = null;
     const channelId = await store.getSetting("channel_id", null);
+    const channelUsername = await store.getSetting("channel_username", null);
     const autoPublish = await store.getSetting("auto_publish", DEFAULTS.autoPublish);
     if (shouldPublishDirectly({ item, autoPublish, channelId })) {
-      await publishItem(env, tg, channelId, item);
+      await publishItem(env, tg, channelId, item, channelUsername);
       item.status = "published";
       item.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
     } else {
@@ -431,7 +469,7 @@ async function scan(store, tg, env) {
           sourceId: source.id,
           sourceName: source.name,
           title: (feedItem.title || "(untitled)").slice(0, 500),
-          url: feedItem.link || null,
+          url: cleanUrl(feedItem.link),
           content: feedItem.content || "",
           imageUrl: feedItem.image || null,
           status: "new",
@@ -471,7 +509,16 @@ var HELP = `\u{1F5DE} \u0627\u06CC\u0631\u0627\u0646 \u0644\u0627\u06CC\u0646 | 
 
 \u06A9\u0644\u06CC\u062F\u0647\u0627\u06CC API \u0641\u0642\u0637 \u0627\u0632 \u0637\u0631\u06CC\u0642 Cloudflare Secrets \u062A\u0646\u0638\u06CC\u0645 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.`;
 async function reply(tg, chatId, text, extra = {}) {
-  return tg("sendMessage", { chat_id: chatId, text: directionSafe(text), ...extra });
+  return tg("sendMessage", { chat_id: chatId, text: directionSafe(sanitizeHtml(text)), ...extra });
+}
+async function setChannel(store, tg, chatId) {
+  await store.setSetting("channel_id", chatId);
+  try {
+    const chat = await tg("getChat", { chat_id: chatId });
+    await store.setSetting("channel_username", chat.username ? `@${chat.username}` : null);
+  } catch (e) {
+    console.warn("getChat failed", { error: e.message });
+  }
 }
 async function handleMessage(store, tg, env, message) {
   const text = message.text || "";
@@ -522,7 +569,7 @@ async function handleMessage(store, tg, env, message) {
   if (origin?.type === "channel" && origin.chat?.id && admin) {
     const channelId = await store.getSetting("channel_id", null);
     if (channelId === null) {
-      await store.setSetting("channel_id", origin.chat.id);
+      await setChannel(store, tg, origin.chat.id);
       await reply(tg, message.chat.id, `\u2705 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${origin.chat.id}`);
     } else if (channelId === origin.chat.id) {
       await reply(tg, message.chat.id, `\u0627\u06CC\u0646 \u06A9\u0627\u0646\u0627\u0644 \u0647\u0645\u06CC\u0646 \u062D\u0627\u0644\u0627 \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F\u0647 \u0627\u0633\u062A: ${channelId}`);
@@ -557,15 +604,20 @@ async function handleMessage(store, tg, env, message) {
     await processItem(store, tg, env, item);
     return reply(tg, message.chat.id, "\u{1F4E5} \u062F\u0631\u06CC\u0627\u0641\u062A \u0634\u062F \u0648 \u067E\u0631\u062F\u0627\u0632\u0634 \u0634\u062F. \u0646\u062A\u06CC\u062C\u0647 \u062F\u0631 /queue \u06CC\u0627 \u06A9\u0627\u0646\u0627\u0644 \u0645\u06CC\u200C\u0622\u06CC\u062F.");
   }
-  const adminCommands = ["/setchannel", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];
+  const adminCommands = ["/setchannel", "/setusername", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, "\u26D4 \u0627\u06CC\u0646 \u062F\u0633\u062A\u0648\u0631 \u0641\u0642\u0637 \u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631 \u0631\u0628\u0627\u062A \u0627\u0633\u062A.");
     switch (command) {
       case "/setchannel": {
         const id = Number(args[0]);
         if (!Number.isInteger(id)) return reply(tg, message.chat.id, "\u06A9\u0627\u0631\u0628\u0631\u062F: /setchannel <chat_id>");
-        await store.setSetting("channel_id", id);
+        await setChannel(store, tg, id);
         return reply(tg, message.chat.id, `\u2705 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${id}`);
+      }
+      case "/setusername": {
+        const username = args[0] ? args[0].startsWith("@") ? args[0] : `@${args[0]}` : null;
+        await store.setSetting("channel_username", username);
+        return reply(tg, message.chat.id, username ? `\u2705 \u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${username}` : "\u2705 \u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 \u067E\u0627\u06A9 \u0634\u062F.");
       }
       case "/addsource": {
         const url = args[0];
@@ -636,8 +688,9 @@ async function handleCallback(store, tg, env, query) {
   if (item.status === "published") return answer("\u2705 \u0627\u06CC\u0646 \u062E\u0628\u0631 \u0642\u0628\u0644\u0627\u064B \u0645\u0646\u062A\u0634\u0631 \u0634\u062F\u0647 \u0627\u0633\u062A.");
   const channelId = await store.getSetting("channel_id", null);
   if (channelId === null) return answer("\u274C \u0627\u0628\u062A\u062F\u0627 \u06A9\u0627\u0646\u0627\u0644 \u0631\u0627 \u062A\u0646\u0638\u06CC\u0645 \u06A9\u0646\u06CC\u062F");
+  const channelUsername = await store.getSetting("channel_username", null);
   try {
-    await publishItem(env, tg, channelId, item);
+    await publishItem(env, tg, channelId, item, channelUsername);
     item.status = "published";
     item.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
     await store.updateItem(item);
@@ -653,6 +706,7 @@ var COMMANDS = [
   { command: "help", description: "\u0631\u0627\u0647\u0646\u0645\u0627 / Help" },
   { command: "setup", description: "\u0631\u0627\u0647\u200C\u0627\u0646\u062F\u0627\u0632\u06CC \u0627\u0648\u0644\u06CC\u0647 / Bootstrap admin" },
   { command: "setchannel", description: "\u062A\u0646\u0638\u06CC\u0645 \u06A9\u0627\u0646\u0627\u0644 / Set channel" },
+  { command: "setusername", description: "\u0627\u0645\u0636\u0627\u06CC \u06A9\u0627\u0646\u0627\u0644 / Channel signature" },
   { command: "addsource", description: "\u0627\u0641\u0632\u0648\u062F\u0646 \u0645\u0646\u0628\u0639 RSS / Add RSS source" },
   { command: "sourcelist", description: "\u0644\u06CC\u0633\u062A \u0645\u0646\u0627\u0628\u0639 / List sources" },
   { command: "deletesource", description: "\u062D\u0630\u0641 \u0645\u0646\u0628\u0639 / Delete source" },

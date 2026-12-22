@@ -1,15 +1,16 @@
-import { directionSafe } from './text.js';
+import { directionSafe, sanitizeHtml } from './text.js';
 
-export const SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for a Telegram news channel.
+export const SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for a popular Telegram news channel.
 Rules:
-- Write in natural, fluent Persian.
-- Start with a catchy but accurate headline in bold (use **text**).
-- Then write a short lead of 2-4 sentences summarizing the news.
+- Write in natural, fluent, engaging Persian.
+- Start the post with 1-3 relevant emojis or flags that match the news (for example 🇺🇸💥🇮🇷 for a US-Iran conflict, 🚨 for breaking news, 🇾🇪 for Yemen news). Keep it tasteful.
+- First line: a catchy but accurate headline in bold using HTML tags <b>...</b>. Use <b> ONLY for the headline — no other HTML tags, no markdown **.
+- Then a short lead of 1-3 sentences.
+- For major news, add 1-2 short paragraphs with the key details and a brief analytical note about why it matters. For minor news, keep it to 1-2 sentences total.
+- Write in plain paragraphs, no bullet lists.
 - Preserve all facts: names, numbers, dates, places. Never invent facts.
 - Keep proper nouns, brand names and technical terms in their original language when needed.
-- Do not add commentary or opinions.
-- Do not include any source link in your answer; the bot adds it separately.
-- First decide IMPORTANCE: "high" only for major news with broad audience interest (war, politics, economy, big international events, major Iran news). "low" for routine, local, minor or already-widely-covered items.
+- Do NOT include any source link, source name, or channel signature in your answer — the bot adds those separately.
 - Return ONLY in this exact format, nothing else:
 IMPORTANCE: high|low
 POST:
@@ -21,11 +22,10 @@ export function buildPrompt(item) {
   return `${source}${link}Headline: ${item.title}\n\nContent:\n${item.content || '(no content provided)'}`;
 }
 
-export function buildPostText({ post, title, url, sourceName }) {
-  const body = post || title || '';
-  const sourceLine = sourceName ? `📰 منبع: ${sourceName}` : '📰 منبع';
-  const linkLine = url ? `\n🔗 ${url}` : '';
-  return directionSafe(`${body}\n\n${sourceLine}${linkLine}`);
+export function buildPostText({ post, title, channelUsername }) {
+  const body = sanitizeHtml(post || title || '');
+  const signature = channelUsername ? `\n\n${channelUsername}` : '';
+  return directionSafe(`${body}${signature}`);
 }
 
 export function postKeyboard(url) {

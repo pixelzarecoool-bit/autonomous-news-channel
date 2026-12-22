@@ -46,6 +46,38 @@ function firstAttr(block, tagName, attrName) {
   return '';
 }
 
+function extractImage(block, rawContent) {
+  const candidates = [];
+  const imgMatch = rawContent.match(/<img[^>]+src=["']([^"']+)["']/i);
+  if (imgMatch) candidates.push(imgMatch[1]);
+  const mediaMatch = block.match(/<media:(?:thumbnail|content)\b[^>]*?\burl=["']([^"']+)["']/i);
+  if (mediaMatch) candidates.push(mediaMatch[1]);
+  const encMatch = block.match(/<enclosure\b[^>]*>/i);
+  if (encMatch) {
+    const urlMatch = encMatch[0].match(/url=["']([^"']+)["']/i);
+    const typeMatch = encMatch[0].match(/type=["']([^"']*)["']/i);
+    if (urlMatch && (typeMatch ? /image/i.test(typeMatch[1]) : /\.(jpe?g|png|webp|gif)/i.test(urlMatch[1]))) {
+      candidates.push(urlMatch[1]);
+    }
+  }
+  return candidates.length > 0 ? decodeEntities(candidates[0]) : '';
+}
+
+const TRACKING_PARAM_RE = /^(utm_|at_medium|at_campaign|at_source|fbclid|gclid)/i;
+
+export function cleanUrl(url) {
+  if (!url) return url;
+  try {
+    const parsed = new URL(url);
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (TRACKING_PARAM_RE.test(key)) parsed.searchParams.delete(key);
+    }
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
 function parseItem(block, isAtom) {
   const title = stripHtml(tag(block, 'title'));
   let link = '';
@@ -56,8 +88,7 @@ function parseItem(block, isAtom) {
     if (!link && block.includes('<link')) link = firstAttr(block, 'link', 'href');
   }
   const rawContent = tag(block, 'content:encoded') || tag(block, 'content') || tag(block, 'description') || tag(block, 'summary');
-  const imageMatch = rawContent.match(/<img[^>]+src=["']([^"']+)["']/i);
-  const image = imageMatch ? decodeEntities(imageMatch[1]) : '';
+  const image = extractImage(block, rawContent);
   const guid = tag(block, 'guid') || tag(block, 'id');
   const published = tag(block, 'pubDate') || tag(block, 'published') || tag(block, 'updated') || tag(block, 'date');
   return {
