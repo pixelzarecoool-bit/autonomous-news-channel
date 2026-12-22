@@ -83,6 +83,16 @@ tgcloud/handlers, tasks, schema.js, endpoints   Telegram Serverless edition
 
 **Deduplication**: `guid` = feed `guid` → else `link` → else `sourceId:hash(title)`; forwards use `fwd:hash(origin)`.
 
+## Telegram sources
+
+Telegram's Bot API cannot read arbitrary public channels' history. Three ingestion paths exist:
+
+1. **Manual forwarding (available now)**: any post forwarded to the bot becomes an item (`sourceId: forward`) and goes through the same AI rewrite → draft → approve → publish pipeline. Text, captions and **photos** are supported (`photoFileId` is re-uploaded on publish); **video support is planned**.
+2. **Cooperative channels (planned)**: if a channel owner adds the bot as a member, the bot receives their new posts in real time via `channel_post` webhook updates and can ingest them automatically — a permanent feed without polling. This also enables the planned agentic follow-ups, which need channel history.
+3. **RSS mirrors (available now)**: third-party services that expose public channels as RSS can be added with `/addsource`. Reliability varies by provider.
+
+Cron scans only cover RSS sources; Telegram posts arrive via forwarding or (planned) `channel_post` webhooks.
+
 ## Key design decisions
 
 - **HTML formatting, not markdown**: Telegram doesn't render `**`. The AI emits only `<b>` for the headline; `sanitizeHtml` escapes all other `& < >` and restores only `<b>`; every send uses `parse_mode: HTML`.
