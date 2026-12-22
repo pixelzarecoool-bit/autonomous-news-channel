@@ -15,7 +15,7 @@ RSS sources ──(cron */30 min, UTC)──> scan task ──> dedupe (guid) �
                                     auto-publish OFF -> /queue + approve/reject buttons
 ```
 
-- **Hosting**: two options — Telegram Serverless (if BotFather shows it for your bot) or **GitHub Actions free scheduled workflows** (recommended when Serverless is unavailable). Both run the same scanning, AI rewriting, importance scoring and publishing logic.
+- **Hosting**: three options — **Cloudflare Workers** (instant webhook responses + cron scans, recommended), GitHub Actions free scheduled workflows, or Telegram Serverless (if available on your bot). All run the same scanning, AI rewriting, importance scoring and publishing logic.
 - **AI keys**: stored in the bot's database via `/addkey`, never in code. Providers are tried in order (fallback).
 - **Default sources** (all verified live): BBC Persian, ISNA, Hamshahri, Tabnak, Zoomit (Persian) + Al Jazeera, BBC World, Middle East Eye (English). Remove any with `/deletesource <id>` or add your own — your list replaces the defaults once you modify it.
 - **Importance scoring**: the AI labels every story `high` or `low`. With `/autopublish on`, high-importance RSS stories publish **automatically**; low-importance ones — and **all forwarded posts**, always — wait in your review queue.
@@ -83,6 +83,41 @@ Notes:
 - If a state commit is rejected (e.g. branch protection), adjust the protection settings or workflow permissions.
 - GitHub may auto-disable scheduled workflows on public repos after 60 days of inactivity — if scans stop, re-enable them in the **Actions** tab.
 - `/addkey` does not exist in this edition — keys are GitHub secrets only.
+
+## Option C — Cloudflare Workers (recommended for instant responses)
+
+A Cloudflare Worker answers bot messages **instantly** through a Telegram webhook, runs feed scans on a cron every 30 min, and stores state in a free D1 database. Everything stays on the free tier.
+
+### Browser-only deployment (no laptop setup needed)
+
+1. Create a free account at **dash.cloudflare.com**.
+2. **D1 → Create database** `iranline-news` → open it → **Console** → paste and run the statements in `cloudflare/schema.sql`.
+3. **Workers & Pages → Create → Handler Editor** → paste the entire contents of `cloudflare/worker.bundle.js` (one self-contained file) → **Deploy**. Note your worker URL, e.g. `https://iranline-news.<account>.workers.dev`.
+4. Worker **Settings → Variables**:
+   - Add a **D1 binding** named `DB` → select `iranline-news`.
+   - Add secrets: `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`), and `WEBHOOK_SETUP_KEY` = any random string you choose (a one-time setup password).
+5. **Triggers → Add Cron** → `*/30 * * * *` (scan every 30 min).
+6. Open once in your browser: `https://<worker-url>/register?key=<WEBHOOK_SETUP_KEY>` — this registers the Telegram webhook. From then on, messages are answered **instantly**.
+
+### CLI deployment (alternative)
+
+```bash
+npm install -g wrangler
+npx wrangler login
+cd cloudflare
+npx wrangler d1 create iranline-news   # paste the returned database_id into wrangler.toml
+npx wrangler d1 execute iranline-news --file schema.sql
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put GROQ_API_KEY
+npx wrangler secret put WEBHOOK_SETUP_KEY
+npx wrangler deploy
+# then open /register?key=... in the browser as above
+```
+
+Notes:
+- API keys live only in Cloudflare secrets; the Worker calls Groq and Telegram directly over HTTPS.
+- Free tier: 100k Worker requests/day and D1 5M reads / 100k writes per day — far beyond this bot's needs.
+- If you previously deployed the GitHub Actions edition, **disable its workflows** (Actions tab) so scans don't double-post.
 
 ## Commands
 

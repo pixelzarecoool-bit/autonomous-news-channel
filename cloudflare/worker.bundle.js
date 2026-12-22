@@ -1,0 +1,654 @@
+// tgcloud/lib/config.js
+var PROVIDERS = {
+  groq: {
+    name: "Groq",
+    url: "https://api.groq.com/openai/v1/chat/completions",
+    defaultModel: "llama-3.3-70b-versatile"
+  },
+  gemini: {
+    name: "Google Gemini",
+    url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    defaultModel: "gemini-2.0-flash-lite"
+  },
+  openrouter: {
+    name: "OpenRouter",
+    url: "https://openrouter.ai/api/v1/chat/completions",
+    defaultModel: "openai/gpt-4o-mini"
+  },
+  custom: {
+    name: "Custom OpenAI-compatible",
+    url: null,
+    defaultModel: "gpt-4o-mini"
+  }
+};
+var DEFAULT_SOURCES = [
+  { id: "bbc-persian", type: "rss", url: "http://www.bbc.co.uk/persian/index.xml", name: "BBC Persian", active: true },
+  { id: "isna", type: "rss", url: "https://www.isna.ir/rss", name: "ISNA (\u0627\u06CC\u0633\u0646\u0627)", active: true },
+  { id: "hamshahri", type: "rss", url: "https://www.hamshahrionline.ir/rss", name: "Hamshahri Online (\u0647\u0645\u0634\u0647\u0631\u06CC)", active: true },
+  { id: "tabnak", type: "rss", url: "https://www.tabnak.ir/fa/rss/allnews", name: "Tabnak (\u062A\u0627\u0628\u0646\u0627\u06A9)", active: true },
+  { id: "zoomit", type: "rss", url: "https://www.zoomit.ir/rss/", name: "Zoomit (\u0632\u0648\u0645\u06CC\u062A)", active: true },
+  { id: "aljazeera", type: "rss", url: "https://www.aljazeera.com/xml/rss/all.xml", name: "Al Jazeera", active: true },
+  { id: "bbc-world", type: "rss", url: "http://feeds.bbci.co.uk/news/rss.xml", name: "BBC World", active: true },
+  { id: "middle-east-eye", type: "rss", url: "https://www.middleeasteye.net/rss", name: "Middle East Eye", active: true }
+];
+var DEFAULTS = {
+  autoPublish: false,
+  maxRetries: 3,
+  pendingPerScan: 5,
+  feedItemLimit: 10
+};
+
+// cloudflare/src/store.js
+function createStore(env) {
+  const DB = env.DB;
+  async function getSetting(key, fallback = null) {
+    const row = await DB.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
+    if (!row) return fallback;
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      return fallback;
+    }
+  }
+  async function setSetting(key, value) {
+    await DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, JSON.stringify(value)).run();
+  }
+  async function getSources() {
+    const sources = await getSetting("sources", null);
+    return Array.isArray(sources) ? sources : DEFAULT_SOURCES.map((s) => ({ ...s }));
+  }
+  async function setSources(sources) {
+    await setSetting("sources", sources);
+  }
+  function rowToItem(row) {
+    const item = JSON.parse(row.data);
+    item.id = row.id;
+    return item;
+  }
+  async function listItems() {
+    const { results } = await DB.prepare("SELECT id, data FROM items").all();
+    return results.map(rowToItem);
+  }
+  async function getItemByGuid(guid) {
+    const row = await DB.prepare("SELECT id, data FROM items WHERE guid = ?").bind(guid).first();
+    return row ? rowToItem(row) : null;
+  }
+  async function getItemById(id) {
+    const row = await DB.prepare("SELECT id, data FROM items WHERE id = ?").bind(id).first();
+    return row ? rowToItem(row) : null;
+  }
+  async function createItem(item) {
+    const result = await DB.prepare("INSERT INTO items (guid, data) VALUES (?, ?)").bind(item.guid, JSON.stringify(item)).run();
+    item.id = result.meta.last_row_id;
+    await updateItem(item);
+    return item;
+  }
+  async function updateItem(item) {
+    const { id, ...data } = item;
+    await DB.prepare("UPDATE items SET data = ? WHERE id = ?").bind(JSON.stringify(data), id).run();
+  }
+  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getItemById, createItem, updateItem };
+}
+
+// cloudflare/src/telegram.js
+function createTelegram(env) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  async function tg(method, params = {}) {
+    if (!token) throw new Error("TELEGRAM_BOT_TOKEN secret is not set");
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params)
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(`${method}: ${data.description}`);
+    return data.result;
+  }
+  return { tg };
+}
+
+// tgcloud/lib/rss.js
+function decodeEntities(text) {
+  if (!text) return "";
+  return text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16))).replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10))).replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'");
+}
+function stripHtml(html) {
+  if (!html) return "";
+  return decodeEntities(
+    html.replace(/<\?(xml|php)[\s\S]*?\?>/g, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ")
+  ).replace(/\s+/g, " ").trim();
+}
+function tag(block, name) {
+  const m = block.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, "i"));
+  if (!m) return "";
+  return decodeEntities(m[1].trim());
+}
+function firstAttr(block, tagName, attrName) {
+  const re = new RegExp(`<${tagName}\\b[^>]*>`, "gi");
+  const tags = block.match(re) || [];
+  for (const t of tags) {
+    const m = t.match(new RegExp(`\\b${attrName}="([^"]*)"`, "i"));
+    if (m) return decodeEntities(m[1]);
+  }
+  return "";
+}
+function parseItem(block, isAtom) {
+  const title = stripHtml(tag(block, "title"));
+  let link = "";
+  if (isAtom) {
+    link = firstAttr(block, "link", "href");
+  } else {
+    link = tag(block, "link");
+    if (!link && block.includes("<link")) link = firstAttr(block, "link", "href");
+  }
+  const rawContent = tag(block, "content:encoded") || tag(block, "content") || tag(block, "description") || tag(block, "summary");
+  const imageMatch = rawContent.match(/<img[^>]+src=["']([^"']+)["']/i);
+  const image = imageMatch ? decodeEntities(imageMatch[1]) : "";
+  const guid = tag(block, "guid") || tag(block, "id");
+  const published = tag(block, "pubDate") || tag(block, "published") || tag(block, "updated") || tag(block, "date");
+  return {
+    title,
+    link,
+    guid,
+    published,
+    image,
+    content: stripHtml(rawContent).slice(0, 3e3)
+  };
+}
+function parseFeed(xml, { limit = 20 } = {}) {
+  if (typeof xml !== "string" || !xml.trim()) return [];
+  const isAtom = /<feed\b/i.test(xml) && /<entry\b/i.test(xml);
+  const blockRe = isAtom ? /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi : /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  const items = [];
+  let m;
+  while ((m = blockRe.exec(xml)) !== null) {
+    items.push(parseItem(m[1], isAtom));
+    if (items.length >= limit) break;
+  }
+  return items.filter((it) => it.title || it.link);
+}
+function hashText(text) {
+  let h1 = 2166136261;
+  let h2 = 16777619;
+  const str = String(text);
+  for (let i = 0; i < str.length; i++) {
+    h1 = Math.imul(h1 ^ str.charCodeAt(i), h2) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0");
+}
+function itemGuid(item, sourceId) {
+  if (item.guid) return String(item.guid).slice(0, 500);
+  if (item.link) return String(item.link).slice(0, 500);
+  return `${sourceId}:${hashText(item.title)}`;
+}
+
+// tgcloud/lib/format.js
+var SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for a Telegram news channel.
+Rules:
+- Write in natural, fluent Persian.
+- Start with a catchy but accurate headline in bold (use **text**).
+- Then write a short lead of 2-4 sentences summarizing the news.
+- Preserve all facts: names, numbers, dates, places. Never invent facts.
+- Do not add commentary or opinions.
+- Do not include any source link in your answer; the bot adds it separately.
+- First decide IMPORTANCE: "high" only for major news with broad audience interest (war, politics, economy, big international events, major Iran news). "low" for routine, local, minor or already-widely-covered items.
+- Return ONLY in this exact format, nothing else:
+IMPORTANCE: high|low
+POST:
+<the post text>`;
+function buildPrompt(item) {
+  const source = item.sourceName ? `Source: ${item.sourceName}
+` : "";
+  const link = item.url ? `Link: ${item.url}
+` : "";
+  return `${source}${link}Headline: ${item.title}
+
+Content:
+${item.content || "(no content provided)"}`;
+}
+function buildPostText({ post, title, url, sourceName }) {
+  const body = post || title || "";
+  const sourceLine = sourceName ? `\u{1F4F0} \u0645\u0646\u0628\u0639: ${sourceName}` : "\u{1F4F0} \u0645\u0646\u0628\u0639";
+  const linkLine = url ? `
+\u{1F517} ${url}` : "";
+  return `${body}
+
+${sourceLine}${linkLine}`;
+}
+function postKeyboard(url) {
+  if (!url) return void 0;
+  return {
+    inline_keyboard: [[{ text: "\u{1F517} \u0645\u0646\u0628\u0639 \u062E\u0628\u0631 / Source", url }]]
+  };
+}
+function approvalKeyboard(itemId) {
+  return {
+    inline_keyboard: [[
+      { text: "\u2705 \u0627\u0646\u062A\u0634\u0627\u0631 / Publish", callback_data: `approve:${itemId}` },
+      { text: "\u274C \u0631\u062F / Reject", callback_data: `reject:${itemId}` }
+    ]]
+  };
+}
+
+// cloudflare/src/publisher.js
+async function fetchBytes(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+async function telegramFileBytes(env, fileId) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  const fileRes = await fetch(`https://api.telegram.org/bot${token}/getFile`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file_id: fileId })
+  });
+  const fileData = await fileRes.json();
+  if (!fileData.ok) throw new Error(`getFile: ${fileData.description}`);
+  const res = await fetch(`https://api.telegram.org/file/bot${token}/${fileData.result.file_path}`);
+  if (!res.ok) throw new Error(`file download HTTP ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+async function sendPhoto(env, chatId, bytes, caption, replyMarkup) {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("photo", new Blob([bytes], { type: "image/jpeg" }), "photo.jpg");
+  form.append("caption", caption.slice(0, 1e3));
+  if (replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: "POST", body: form });
+  const data = await res.json();
+  if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
+  return data.result;
+}
+async function publishItem(env, tg, channelId, item) {
+  const text = buildPostText({ post: item.post, title: item.title, url: item.url, sourceName: item.sourceName });
+  const replyMarkup = postKeyboard(item.url);
+  if (item.photoFileId || item.imageUrl) {
+    try {
+      const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
+      return await sendPhoto(env, channelId, bytes, text, replyMarkup);
+    } catch (e) {
+      console.warn("photo publish failed, falling back to text only", { error: e.message });
+    }
+  }
+  return tg("sendMessage", { chat_id: channelId, text, reply_markup: replyMarkup });
+}
+
+// tgcloud/lib/llm.js
+function parseAssistantContent(raw, providerName) {
+  const content = String(raw || "").trim();
+  if (!content) throw new Error(`${providerName} returned empty content`);
+  const importanceMatch = content.match(/IMPORTANCE:\s*(high|low)/i);
+  const importance = importanceMatch ? importanceMatch[1].toLowerCase() : "low";
+  const postMatch = content.match(/POST:\s*([\s\S]*)$/i);
+  const text = (postMatch ? postMatch[1] : content).trim();
+  if (!text) throw new Error(`${providerName} returned empty post`);
+  return { text, importance };
+}
+async function callProvider({ fetchFn, provider, item }) {
+  const def = PROVIDERS[provider.provider] || PROVIDERS.custom;
+  const url = provider.baseUrl || def.url;
+  if (!url) throw new Error(`Provider "${provider.provider}" requires a baseUrl`);
+  const model = provider.model || def.defaultModel;
+  const res = await fetchFn(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${provider.apiKey}`
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
+        { role: "user", content: buildPrompt(item) }
+      ],
+      temperature: 0.7,
+      max_tokens: 512
+    })
+  });
+  if (!res.ok) throw new Error(`${def.name} HTTP ${res.status}`);
+  const data = await res.json();
+  const parsed = parseAssistantContent(data?.choices?.[0]?.message?.content, def.name);
+  return { ...parsed, provider: provider.id || provider.provider, model };
+}
+async function generatePost({ fetchFn, providers, item }) {
+  if (!Array.isArray(providers) || providers.length === 0) {
+    throw new Error("No LLM providers configured");
+  }
+  const errors = [];
+  for (const provider of providers) {
+    try {
+      return await callProvider({ fetchFn, provider, item });
+    } catch (e) {
+      errors.push(`${provider.id || provider.provider}: ${e.message}`);
+      console.warn("LLM provider failed", { provider: provider.id || provider.provider, error: e.message });
+    }
+  }
+  throw new Error(`All LLM providers failed -> ${errors.join(" | ")}`);
+}
+
+// cloudflare/src/processor.js
+function llmProvidersFromEnv(env) {
+  const providers = [];
+  if (env.GROQ_API_KEY) providers.push({ id: "groq", provider: "groq", apiKey: env.GROQ_API_KEY });
+  if (env.GEMINI_API_KEY) providers.push({ id: "gemini", provider: "gemini", apiKey: env.GEMINI_API_KEY });
+  return providers;
+}
+async function notifyAdmins(store, tg, text, replyMarkup) {
+  const adminIds = await store.getSetting("admin_ids", []);
+  for (const id of adminIds) {
+    try {
+      await tg("sendMessage", { chat_id: id, text, reply_markup: replyMarkup });
+    } catch (e) {
+      console.warn("notifyAdmins failed", { chatId: id, error: e.message });
+    }
+  }
+}
+function shouldPublishDirectly({ item, autoPublish, channelId }) {
+  return Boolean(autoPublish && channelId && item.sourceId !== "forward" && item.importance === "high");
+}
+async function processItem(store, tg, env, item) {
+  if (item.status !== "new") return;
+  const providers = llmProvidersFromEnv(env);
+  if (providers.length === 0) {
+    console.log("no LLM keys configured, leaving item new", { itemId: item.id });
+    return;
+  }
+  try {
+    const { text, importance } = await generatePost({
+      fetchFn: (url, opts) => fetch(url, opts),
+      providers,
+      item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName }
+    });
+    item.post = text;
+    item.importance = importance;
+    item.error = null;
+    const channelId = await store.getSetting("channel_id", null);
+    const autoPublish = await store.getSetting("auto_publish", DEFAULTS.autoPublish);
+    if (shouldPublishDirectly({ item, autoPublish, channelId })) {
+      await publishItem(env, tg, channelId, item);
+      item.status = "published";
+      item.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
+    } else {
+      item.status = "draft";
+      const reason = item.sourceId === "forward" ? "\u0641\u0648\u0631\u0648\u0627\u0631\u062F \u0634\u0645\u0627" : `\u0627\u0647\u0645\u06CC\u062A: ${importance === "high" ? "\u0632\u06CC\u0627\u062F" : "\u06A9\u0645"}`;
+      await notifyAdmins(store, tg, `\u{1F4DD} \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 \u062C\u062F\u06CC\u062F #${item.id} (${reason})
+
+${text}`, approvalKeyboard(item.id));
+    }
+  } catch (e) {
+    item.retries = (item.retries || 0) + 1;
+    item.error = String(e.message || e).slice(0, 500);
+    if (item.retries >= DEFAULTS.maxRetries) item.status = "failed";
+    console.error("process failed", { itemId: item.id, error: e.message });
+  }
+  await store.updateItem(item);
+}
+async function scan(store, tg, env) {
+  const stats = { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, errors: [] };
+  const sources = (await store.getSources()).filter((s) => s.type === "rss" && s.active !== false);
+  for (const source of sources) {
+    try {
+      const res = await fetch(source.url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const xml = await res.text();
+      const feedItems = parseFeed(xml, { limit: DEFAULTS.feedItemLimit });
+      stats.fetched += feedItems.length;
+      for (const feedItem of feedItems) {
+        const guid = itemGuid(feedItem, source.id);
+        if (await store.getItemByGuid(guid)) continue;
+        await store.createItem({
+          guid,
+          sourceId: source.id,
+          sourceName: source.name,
+          title: (feedItem.title || "(untitled)").slice(0, 500),
+          url: feedItem.link || null,
+          content: feedItem.content || "",
+          imageUrl: feedItem.image || null,
+          status: "new",
+          retries: 0,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        stats.inserted += 1;
+      }
+    } catch (e) {
+      stats.errors.push(`${source.name || source.url}: ${e.message}`);
+      console.error("feed fetch failed", { source: source.url, error: e.message });
+    }
+  }
+  const pending = (await store.listItems()).filter((i) => i.status === "new").sort((a, b) => a.id - b.id).slice(0, DEFAULTS.pendingPerScan);
+  for (const item of pending) {
+    await processItem(store, tg, env, item);
+    if (item.status !== "new") stats.processed += 1;
+  }
+  await store.setSetting("last_scan", stats);
+  return stats;
+}
+
+// cloudflare/src/handlers.js
+var HELP = `\u{1F5DE} \u0627\u06CC\u0631\u0627\u0646 \u0644\u0627\u06CC\u0646 | Iran Line News
+
+\u062F\u0633\u062A\u0648\u0631\u0647\u0627\u06CC \u0645\u062F\u06CC\u0631 / Admin commands:
+/setup \u2014 \u0631\u0627\u0647\u200C\u0627\u0646\u062F\u0627\u0632\u06CC \u0627\u0648\u0644\u06CC\u0647
+(\u06CC\u0627 \u06CC\u06A9 \u067E\u0633\u062A \u0627\u0632 \u06A9\u0627\u0646\u0627\u0644 \u062E\u0648\u062F\u062A\u0627\u0646 \u0631\u0627 \u0628\u0631\u0627\u06CC \u0631\u0628\u0627\u062A \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F \u062A\u0627 \u06A9\u0627\u0646\u0627\u0644 \u062A\u0646\u0638\u06CC\u0645 \u0634\u0648\u062F)
+/setchannel <chat_id> \u2014 \u062A\u0646\u0638\u06CC\u0645 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F
+/addsource <rss_url> [\u0646\u0627\u0645] \u2014 \u0627\u0641\u0632\u0648\u062F\u0646 \u0645\u0646\u0628\u0639 RSS
+/sourcelist \u2014 \u0644\u06CC\u0633\u062A \u0645\u0646\u0627\u0628\u0639
+/deletesource <id> \u2014 \u062D\u0630\u0641 \u0645\u0646\u0628\u0639
+/autopublish <on|off> \u2014 \u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0627\u062E\u0628\u0627\u0631 \u0645\u0647\u0645
+/scan \u2014 \u0627\u062C\u0631\u0627\u06CC \u0641\u0648\u0631\u06CC \u0627\u0633\u06A9\u0646
+/queue \u2014 \u0635\u0641 \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633\u200C\u0647\u0627
+/status \u2014 \u0648\u0636\u0639\u06CC\u062A \u0631\u0628\u0627\u062A
+
+\u06A9\u0644\u06CC\u062F\u0647\u0627\u06CC API \u0641\u0642\u0637 \u0627\u0632 \u0637\u0631\u06CC\u0642 Cloudflare Secrets \u062A\u0646\u0638\u06CC\u0645 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.`;
+async function reply(tg, chatId, text, extra = {}) {
+  return tg("sendMessage", { chat_id: chatId, text, ...extra });
+}
+async function handleMessage(store, tg, env, message) {
+  const text = message.text || "";
+  const [raw, ...args] = text.trim().split(/\s+/);
+  const command = (raw || "").split("@")[0].toLowerCase();
+  const fromId = message.from?.id;
+  const adminIds = await store.getSetting("admin_ids", []);
+  const admin = fromId != null && adminIds.includes(fromId);
+  if (command === "/start" || command === "/help") return reply(tg, message.chat.id, HELP);
+  if (command === "/setup") {
+    if (adminIds.length === 0) {
+      await store.setSetting("admin_ids", [fromId]);
+      await reply(tg, message.chat.id, `\u2705 \u0634\u0645\u0627 \u0628\u0647\u200C\u0639\u0646\u0648\u0627\u0646 \u0645\u062F\u06CC\u0631 \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F\u06CC\u062F (id: ${fromId}).
+
+\u062D\u0627\u0644\u0627 \u06CC\u06A9 \u067E\u0633\u062A \u0627\u0632 \u06A9\u0627\u0646\u0627\u0644 \u062E\u0648\u062F\u062A\u0627\u0646 \u0631\u0627 \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F\u060C \u0633\u067E\u0633 /autopublish on`);
+    } else if (admin) {
+      const channelId = await store.getSetting("channel_id", null);
+      await reply(tg, message.chat.id, `\u0645\u062F\u06CC\u0631 \u062A\u0623\u06CC\u06CC\u062F \u0634\u062F. \u06A9\u0627\u0646\u0627\u0644: ${channelId ?? "\u062A\u0646\u0638\u06CC\u0645 \u0646\u0634\u062F\u0647"} | \u0645\u0646\u0627\u0628\u0639: ${(await store.getSources()).length}`);
+    } else {
+      await reply(tg, message.chat.id, "\u26D4 \u0631\u0628\u0627\u062A \u0642\u0628\u0644\u0627\u064B \u0631\u0627\u0647\u200C\u0627\u0646\u062F\u0627\u0632\u06CC \u0634\u062F\u0647 \u0627\u0633\u062A.");
+    }
+    return;
+  }
+  if (command === "/status") {
+    const all = await store.listItems();
+    const count = (s) => all.filter((i) => i.status === s).length;
+    const last = await store.getSetting("last_scan", null);
+    const sources = await store.getSources();
+    const channelId = await store.getSetting("channel_id", null);
+    const autoPublish = await store.getSetting("auto_publish", false);
+    return reply(tg, message.chat.id, `\u{1F4CA} \u0648\u0636\u0639\u06CC\u062A \u0631\u0628\u0627\u062A
+
+\u0645\u062F\u06CC\u0631\u0627\u0646: ${adminIds.length}
+\u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F: ${channelId ?? "\u274C \u062A\u0646\u0638\u06CC\u0645 \u0646\u0634\u062F\u0647"}
+\u0645\u0646\u0627\u0628\u0639 RSS: ${sources.length} (${sources.filter((s) => s.active !== false).length} \u0641\u0639\u0627\u0644)
+\u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631: ${autoPublish ? "\u2705 \u0641\u0639\u0627\u0644" : "\u23F8 \u063A\u06CC\u0631\u0641\u0639\u0627\u0644"}
+\u062C\u062F\u06CC\u062F: ${count("new")} | \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633: ${count("draft")} | \u0645\u0646\u062A\u0634\u0631\u0634\u062F\u0647: ${count("published")}
+\u0622\u062E\u0631\u06CC\u0646 \u0627\u0633\u06A9\u0646: ${last ? `${last.time} \u2014 \u062C\u062F\u06CC\u062F: ${last.inserted}, \u062E\u0637\u0627\u0647\u0627: ${last.errors.length}` : "\u0647\u0646\u0648\u0632 \u0627\u062C\u0631\u0627 \u0646\u0634\u062F\u0647"}`);
+  }
+  const origin = message.forward_origin;
+  if (origin?.type === "channel" && origin.chat?.id && admin) {
+    const channelId = await store.getSetting("channel_id", null);
+    if (channelId === null) {
+      await store.setSetting("channel_id", origin.chat.id);
+      await reply(tg, message.chat.id, `\u2705 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${origin.chat.id}`);
+    } else if (channelId === origin.chat.id) {
+      await reply(tg, message.chat.id, `\u0627\u06CC\u0646 \u06A9\u0627\u0646\u0627\u0644 \u0647\u0645\u06CC\u0646 \u062D\u0627\u0644\u0627 \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F\u0647 \u0627\u0633\u062A: ${channelId}`);
+    } else {
+      await reply(tg, message.chat.id, `\u06A9\u0627\u0646\u0627\u0644 \u0641\u0639\u0644\u06CC: ${channelId}
+\u0628\u0631\u0627\u06CC \u062A\u063A\u06CC\u06CC\u0631: /setchannel ${origin.chat.id}`);
+    }
+    return;
+  }
+  if (origin) {
+    const text2 = message.text || message.caption || "";
+    const hasPhoto = Array.isArray(message.photo) && message.photo.length > 0;
+    if (!text2.trim()) {
+      return reply(tg, message.chat.id, hasPhoto ? "\u0644\u0637\u0641\u0627\u064B \u0628\u0631\u0627\u06CC \u0639\u06A9\u0633\u060C \u06A9\u067E\u0634\u0646 \u06CC\u0627 \u0645\u062A\u0646 \u062E\u0628\u0631 \u0631\u0627 \u0647\u0645 \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F." : "\u0644\u0637\u0641\u0627\u064B \u067E\u0633\u062A\u200C\u0647\u0627\u06CC \u0645\u062A\u0646\u06CC \u0631\u0627 \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F.");
+    }
+    const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? "unknown"}:${origin.message_id ?? message.message_id}`;
+    const guid = `fwd:${hashText(originKey)}`;
+    if (await store.getItemByGuid(guid)) return reply(tg, message.chat.id, "\u{1F501} \u0627\u06CC\u0646 \u067E\u0633\u062A \u0642\u0628\u0644\u0627\u064B \u062B\u0628\u062A \u0634\u062F\u0647 \u0628\u0648\u062F.");
+    const item = await store.createItem({
+      guid,
+      sourceId: "forward",
+      sourceName: origin.chat?.title || origin.sender_chat?.title || "Forwarded message",
+      title: text2.split("\n")[0].slice(0, 120),
+      url: null,
+      content: text2.slice(0, 3e3),
+      imageUrl: null,
+      photoFileId: hasPhoto ? message.photo[message.photo.length - 1].file_id : null,
+      status: "new",
+      retries: 0,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    });
+    await processItem(store, tg, env, item);
+    return reply(tg, message.chat.id, "\u{1F4E5} \u062F\u0631\u06CC\u0627\u0641\u062A \u0634\u062F \u0648 \u067E\u0631\u062F\u0627\u0632\u0634 \u0634\u062F. \u0646\u062A\u06CC\u062C\u0647 \u062F\u0631 /queue \u06CC\u0627 \u06A9\u0627\u0646\u0627\u0644 \u0645\u06CC\u200C\u0622\u06CC\u062F.");
+  }
+  const adminCommands = ["/setchannel", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];
+  if (adminCommands.includes(command)) {
+    if (!admin) return reply(tg, message.chat.id, "\u26D4 \u0627\u06CC\u0646 \u062F\u0633\u062A\u0648\u0631 \u0641\u0642\u0637 \u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631 \u0631\u0628\u0627\u062A \u0627\u0633\u062A.");
+    switch (command) {
+      case "/setchannel": {
+        const id = Number(args[0]);
+        if (!Number.isInteger(id)) return reply(tg, message.chat.id, "\u06A9\u0627\u0631\u0628\u0631\u062F: /setchannel <chat_id>");
+        await store.setSetting("channel_id", id);
+        return reply(tg, message.chat.id, `\u2705 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0642\u0635\u062F \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F: ${id}`);
+      }
+      case "/addsource": {
+        const url = args[0];
+        if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, "\u06A9\u0627\u0631\u0628\u0631\u062F: /addsource <rss_url> [\u0646\u0627\u0645]");
+        const sources = await store.getSources();
+        if (sources.some((s) => s.url === url)) return reply(tg, message.chat.id, "\u0627\u06CC\u0646 \u0645\u0646\u0628\u0639 \u0642\u0628\u0644\u0627\u064B \u0627\u0636\u0627\u0641\u0647 \u0634\u062F\u0647 \u0627\u0633\u062A.");
+        const name = args.slice(1).join(" ") || new URL(url).hostname;
+        sources.push({ id: hashText(url), type: "rss", url, name, active: true });
+        await store.setSources(sources);
+        return reply(tg, message.chat.id, `\u2705 \u0645\u0646\u0628\u0639 \u0627\u0636\u0627\u0641\u0647 \u0634\u062F: ${name}`);
+      }
+      case "/sourcelist": {
+        const sources = await store.getSources();
+        if (sources.length === 0) return reply(tg, message.chat.id, "\u0647\u0646\u0648\u0632 \u0645\u0646\u0628\u0639\u06CC \u0627\u0636\u0627\u0641\u0647 \u0646\u0634\u062F\u0647.");
+        const lines = sources.map((s, i) => `${i + 1}. ${s.active !== false ? "\u2705" : "\u26D4"} ${s.name}
+   id: ${s.id}
+   ${s.url}`);
+        return reply(tg, message.chat.id, `\u0645\u0646\u0627\u0628\u0639 (${sources.length}):
+
+${lines.join("\n\n")}`);
+      }
+      case "/deletesource": {
+        const sources = await store.getSources();
+        const next = sources.filter((s) => s.id !== args[0]);
+        if (next.length === sources.length) return reply(tg, message.chat.id, "\u0645\u0646\u0628\u0639\u06CC \u0628\u0627 \u0627\u06CC\u0646 id \u067E\u06CC\u062F\u0627 \u0646\u0634\u062F. /sourcelist \u0631\u0627 \u0628\u0628\u06CC\u0646\u06CC\u062F.");
+        await store.setSources(next);
+        return reply(tg, message.chat.id, "\u2705 \u0645\u0646\u0628\u0639 \u062D\u0630\u0641 \u0634\u062F.");
+      }
+      case "/autopublish": {
+        const mode = (args[0] || "").toLowerCase();
+        if (!["on", "off"].includes(mode)) return reply(tg, message.chat.id, "\u06A9\u0627\u0631\u0628\u0631\u062F: /autopublish <on|off>");
+        await store.setSetting("auto_publish", mode === "on");
+        return reply(tg, message.chat.id, mode === "on" ? "\u2705 \u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0641\u0639\u0627\u0644 \u0634\u062F. \u0627\u062E\u0628\u0627\u0631 \u0645\u0647\u0645 \u0645\u0633\u062A\u0642\u06CC\u0645 \u0645\u0646\u062A\u0634\u0631 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F\u061B \u0628\u0642\u06CC\u0647 \u0628\u0631\u0627\u06CC \u062A\u0623\u06CC\u06CC\u062F \u0634\u0645\u0627 \u0645\u06CC\u200C\u0622\u06CC\u0646\u062F." : "\u23F8 \u0627\u0646\u062A\u0634\u0627\u0631 \u062E\u0648\u062F\u06A9\u0627\u0631 \u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u0634\u062F. \u0647\u0645\u0647 \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633\u200C\u0647\u0627 \u0628\u0631\u0627\u06CC \u062A\u0623\u06CC\u06CC\u062F \u0634\u0645\u0627 \u0645\u06CC\u200C\u0622\u06CC\u0646\u062F.");
+      }
+      case "/scan": {
+        const stats = await scan(store, tg, env);
+        return reply(tg, message.chat.id, `\u2705 \u0627\u0633\u06A9\u0646 \u0627\u0646\u062C\u0627\u0645 \u0634\u062F: ${stats.inserted} \u062E\u0628\u0631 \u062C\u062F\u06CC\u062F\u060C ${stats.processed} \u067E\u0631\u062F\u0627\u0632\u0634\u200C\u0634\u062F\u0647\u060C ${stats.errors.length} \u062E\u0637\u0627.`);
+      }
+      case "/queue": {
+        const drafts = (await store.listItems()).filter((i) => i.status === "draft").sort((a, b) => b.id - a.id).slice(0, 5);
+        if (drafts.length === 0) return reply(tg, message.chat.id, "\u{1F4ED} \u0635\u0641 \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 \u062E\u0627\u0644\u06CC \u0627\u0633\u062A.");
+        for (const item of drafts) {
+          await reply(tg, message.chat.id, `\u{1F4DD} \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 #${item.id} \u2014 ${item.title}
+
+${item.post || ""}`, { reply_markup: approvalKeyboard(item.id) });
+        }
+        return;
+      }
+    }
+  }
+  return reply(tg, message.chat.id, `\u062F\u0633\u062A\u0648\u0631 \u0634\u0646\u0627\u062E\u062A\u0647 \u0646\u0634\u062F.
+${HELP}`);
+}
+async function handleCallback(store, tg, env, query) {
+  const answer = (text) => tg("answerCallbackQuery", { callback_query_id: query.id, text });
+  const adminIds = await store.getSetting("admin_ids", []);
+  if (!adminIds.includes(query.from?.id)) return answer("\u26D4 Access denied");
+  const [action, rawId] = String(query.data || "").split(":");
+  const itemId = Number(rawId);
+  if (!["approve", "reject"].includes(action) || !Number.isInteger(itemId)) return answer("Invalid action");
+  const item = await store.getItemById(itemId);
+  if (!item) return answer("Item not found");
+  if (action === "reject") {
+    item.status = "rejected";
+    await store.updateItem(item);
+    return answer(`\u274C \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 #${itemId} \u0631\u062F \u0634\u062F`);
+  }
+  if (item.status === "published") return answer("\u2705 \u0627\u06CC\u0646 \u062E\u0628\u0631 \u0642\u0628\u0644\u0627\u064B \u0645\u0646\u062A\u0634\u0631 \u0634\u062F\u0647 \u0627\u0633\u062A.");
+  const channelId = await store.getSetting("channel_id", null);
+  if (channelId === null) return answer("\u274C \u0627\u0628\u062A\u062F\u0627 \u06A9\u0627\u0646\u0627\u0644 \u0631\u0627 \u062A\u0646\u0638\u06CC\u0645 \u06A9\u0646\u06CC\u062F");
+  try {
+    await publishItem(env, tg, channelId, item);
+    item.status = "published";
+    item.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
+    await store.updateItem(item);
+    await answer(`\u2705 \u067E\u06CC\u0634\u200C\u0646\u0648\u06CC\u0633 #${itemId} \u062F\u0631 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0646\u062A\u0634\u0631 \u0634\u062F`);
+  } catch (e) {
+    await answer(`\u274C \u0627\u0646\u062A\u0634\u0627\u0631 \u0646\u0627\u0645\u0648\u0641\u0642: ${String(e.message || e).slice(0, 180)}`);
+  }
+}
+
+// cloudflare/src/worker.js
+var worker_default = {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/") {
+      let update;
+      try {
+        update = await request.json();
+      } catch {
+        return new Response("bad request", { status: 400 });
+      }
+      const store = createStore(env);
+      const { tg } = createTelegram(env);
+      try {
+        if (update.message) await handleMessage(store, tg, env, update.message);
+        else if (update.callback_query) await handleCallback(store, tg, env, update.callback_query);
+      } catch (e) {
+        console.error("update handling failed", { error: e.message });
+      }
+      return new Response("ok");
+    }
+    if (request.method === "GET" && url.pathname === "/register") {
+      if (url.searchParams.get("key") !== env.WEBHOOK_SETUP_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const { tg } = createTelegram(env);
+      const result = await tg("setWebhook", { url: `${url.origin}/` });
+      return Response.json({ ok: true, result });
+    }
+    return new Response("not found", { status: 404 });
+  },
+  async scheduled(event, env) {
+    const store = createStore(env);
+    const { tg } = createTelegram(env);
+    const stats = await scan(store, tg, env);
+    console.log(JSON.stringify(stats));
+  }
+};
+export {
+  worker_default as default
+};
