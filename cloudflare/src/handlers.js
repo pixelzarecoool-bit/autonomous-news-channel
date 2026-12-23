@@ -6,6 +6,7 @@ import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
 import { processItem, scan } from './processor.js';
 import { setChannel, resolveChannelUsername } from './channel.js';
+import { runMarketReport } from './market.js';
 
 const HELP = `🗞 Iran Line — admin commands:
 
@@ -19,6 +20,7 @@ const HELP = `🗞 Iran Line — admin commands:
 /deletesource <id> — delete source
 /autopublish <on|off> — auto-publish important news
 /scan — scan sources now
+/market — post the market report now
 /queue — review drafts
 /status — bot status
 
@@ -120,7 +122,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
     return reply(tg, message.chat.id, '📥 Received and processed. Result will appear in /queue or the channel.');
   }
 
-  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/market', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, '⛔ Access denied — admin only.');
     switch (command) {
@@ -186,6 +188,15 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       case '/scan': {
         const stats = await scan(store, tg, env);
         return reply(tg, message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
+      }
+      case '/market': {
+        try {
+          const result = await runMarketReport(store, tg, env);
+          const warnings = result.warnings.length ? `\n\n⚠️ Warnings:\n${result.warnings.join('\n')}` : '';
+          return reply(tg, message.chat.id, `✅ Market report posted to the channel.\nAssets: ${result.assets.join(', ')}${warnings}`);
+        } catch (e) {
+          return reply(tg, message.chat.id, `⚠️ Market report failed: ${e.message}`);
+        }
       }
       case '/queue': {
         const drafts = (await store.listItems()).filter((i) => i.status === 'draft').sort((a, b) => b.id - a.id).slice(0, 5);

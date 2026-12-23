@@ -2,6 +2,7 @@ import { createStore } from './store.js';
 import { createTelegram } from './telegram.js';
 import { handleMessage, handleCallback } from './handlers.js';
 import { scan } from './processor.js';
+import { runMarketReport, MARKET_CRON } from './market.js';
 
 const COMMANDS = [
   { command: 'start', description: 'Start' },
@@ -15,6 +16,7 @@ const COMMANDS = [
   { command: 'deletesource', description: 'Delete source' },
   { command: 'autopublish', description: 'Auto-publish important news (on|off)' },
   { command: 'scan', description: 'Scan sources now' },
+  { command: 'market', description: 'Post market report now' },
   { command: 'queue', description: 'Review drafts' },
   { command: 'status', description: 'Bot status' },
 ];
@@ -57,7 +59,16 @@ export default {
   async scheduled(event, env) {
     const store = createStore(env);
     const { tg } = createTelegram(env);
-    const stats = await scan(store, tg, env);
-    console.log(JSON.stringify(stats));
+    try {
+      if (event.cron === MARKET_CRON) {
+        const result = await runMarketReport(store, tg, env);
+        console.log(JSON.stringify(result));
+      } else {
+        const stats = await scan(store, tg, env);
+        console.log(JSON.stringify(stats));
+      }
+    } catch (e) {
+      console.error('scheduled task failed', { cron: event.cron, error: e.message });
+    }
   },
 };

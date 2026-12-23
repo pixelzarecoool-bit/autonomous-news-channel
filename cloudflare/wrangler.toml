@@ -11,4 +11,4 @@ database_name = "iranline-news"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["*/30 * * * *", "0 8,11,14,17,20 * * *"]

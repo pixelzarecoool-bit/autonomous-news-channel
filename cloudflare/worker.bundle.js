@@ -629,6 +629,128 @@ ${notices.join("\n")}`);
   return stats;
 }
 
+// cloudflare/src/market.js
+var MARKET_CRON = "0 8,11,14,17,20 * * *";
+var ARZ_SLUGS = ["united-states-dollar", "gold-gerami-18", "emami-gold"];
+function formatNumber(value, maxFractionDigits = 0) {
+  return Number(value).toLocaleString("fa-IR", { maximumFractionDigits: maxFractionDigits });
+}
+function changeText(pct) {
+  if (typeof pct !== "number" || !Number.isFinite(pct)) return "";
+  const rounded = Math.round(pct * 10) / 10;
+  const emoji = rounded > 0 ? "\u{1F4C8}" : rounded < 0 ? "\u{1F4C9}" : "\u2796";
+  const num = formatNumber(Math.abs(rounded), 1);
+  return `${emoji} ${num}\u066A`;
+}
+function tehranStamp(now = /* @__PURE__ */ new Date()) {
+  const iso = new Date(now.getTime() + 3.5 * 3600 * 1e3).toISOString();
+  return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
+}
+function buildMarketText(entries, timeLabel) {
+  const lines = [`\u{1F4B0} \u06AF\u0632\u0627\u0631\u0634 \u0628\u0627\u0632\u0627\u0631 \u2014 ${timeLabel}`];
+  for (const entry of entries) {
+    const digits = entry.unit === "\u062F\u0644\u0627\u0631" ? 2 : 0;
+    const change = changeText(entry.changePct);
+    lines.push(`${entry.emoji} ${entry.label}: ${formatNumber(entry.price, digits)} ${entry.unit}${change ? ` ${change}` : ""}`);
+  }
+  return lines.join("\n");
+}
+async function fetchArzDigital(env, entries) {
+  if (!env.ARZDIGITAL_API_KEY) return { dollarRate: null, warning: "ARZDIGITAL_API_KEY secret is not set \u2014 dollar/gold/coin skipped." };
+  const res = await fetch(`https://api.arzdigital.com/v1/prices?slugs=${ARZ_SLUGS.join(",")}`, {
+    headers: { "X-API-Key": env.ARZDIGITAL_API_KEY }
+  });
+  if (!res.ok) throw new Error(`ArzDigital HTTP ${res.status}`);
+  const payload = await res.json();
+  const data = payload?.data || {};
+  let dollarRate = null;
+  const dollar = data["united-states-dollar"];
+  if (dollar && Number.isFinite(dollar.price_irt)) {
+    dollarRate = dollar.price_irt;
+    entries.push({ emoji: "\u{1F4B5}", label: "\u062F\u0644\u0627\u0631", price: dollar.price_irt, unit: "\u062A\u0648\u0645\u0627\u0646", changePct: dollar.change_irt_24h });
+  }
+  const gold = data["gold-gerami-18"];
+  if (gold && Number.isFinite(gold.price_irt)) {
+    entries.push({ emoji: "\u{1F49B}", label: "\u0637\u0644\u0627 (\u06AF\u0631\u0645 \u06F1\u06F8)", price: gold.price_irt, unit: "\u062A\u0648\u0645\u0627\u0646", changePct: gold.change_irt_24h });
+  }
+  const emami = data["emami-gold"];
+  if (emami && Number.isFinite(emami.price_irt)) {
+    entries.push({ emoji: "\u{1FA99}", label: "\u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC", price: emami.price_irt, unit: "\u062A\u0648\u0645\u0627\u0646", changePct: emami.change_irt_24h });
+  }
+  return { dollarRate, warning: null };
+}
+async function fetchCrypto(entries, dollarRate) {
+  const res = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,tether&vs_currencies=usd&include_24h_change=true");
+  if (!res.ok) throw new Error(`CoinGecko HTTP ${res.status}`);
+  const data = await res.json();
+  const assets = [
+    { key: "bitcoin", emoji: "\u20BF", label: "\u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646" },
+    { key: "tether", emoji: "\u{1F4B2}", label: "\u062A\u062A\u0631" }
+  ];
+  for (const asset of assets) {
+    const usd = data?.[asset.key]?.usd;
+    if (!Number.isFinite(usd)) continue;
+    const changePct = data?.[asset.key]?.usd_24h_change;
+    entries.push(dollarRate ? { emoji: asset.emoji, label: asset.label, price: usd * dollarRate, unit: "\u062A\u0648\u0645\u0627\u0646", changePct } : { emoji: asset.emoji, label: asset.label, price: usd, unit: "\u062F\u0644\u0627\u0631", changePct });
+  }
+}
+async function fetchOil(store, env, entries, stamp) {
+  if (!env.OILPRICEAPI_KEY) return "OILPRICEAPI_KEY secret is not set \u2014 Brent oil skipped.";
+  const res = await fetch("https://api.oilpriceapi.com/v1/prices/latest?by_code=BRENT_CRUDE_USD", {
+    headers: { Authorization: `Token ${env.OILPRICEAPI_KEY}` }
+  });
+  if (!res.ok) throw new Error(`OilPriceAPI HTTP ${res.status}`);
+  const payload = await res.json();
+  const oil = payload?.data;
+  if (payload?.status !== "success" || !oil || !Number.isFinite(oil.price)) throw new Error("OilPriceAPI: unexpected response.");
+  const prev = await store.getSetting("market_oil_last", null);
+  const changePct = prev && Number.isFinite(prev.price) && prev.date !== stamp.date ? (oil.price - prev.price) / prev.price * 100 : null;
+  entries.push({ emoji: "\u{1F6E2}", label: "\u0646\u0641\u062A \u0628\u0631\u0646\u062A", price: oil.price, unit: "\u062F\u0644\u0627\u0631", changePct });
+  await store.setSetting("market_oil_last", { date: stamp.date, price: oil.price });
+  if (oil.stale === true || oil.synthetic === true) return "Brent price may be delayed (source flagged it stale/synthetic).";
+  return null;
+}
+async function runMarketReport(store, tg, env) {
+  const channelId = await store.getSetting("channel_id", null);
+  if (channelId === null) throw new Error("Destination channel is not set. Use /setchannel first.");
+  const stamp = tehranStamp();
+  const entries = [];
+  const warnings = [];
+  try {
+    const { dollarRate, warning } = await fetchArzDigital(env, entries);
+    if (warning) warnings.push(warning);
+    try {
+      await fetchCrypto(entries, dollarRate);
+    } catch (e) {
+      warnings.push(`CoinGecko: ${e.message}`);
+    }
+  } catch (e) {
+    warnings.push(`ArzDigital: ${e.message}`);
+    try {
+      await fetchCrypto(entries, null);
+    } catch (e2) {
+      warnings.push(`CoinGecko: ${e2.message}`);
+    }
+  }
+  try {
+    const warning = await fetchOil(store, env, entries, stamp);
+    if (warning) warnings.push(warning);
+  } catch (e) {
+    warnings.push(`OilPriceAPI: ${e.message}`);
+  }
+  if (entries.length === 0) throw new Error(`No market data available. ${warnings.join(" | ")}`);
+  const channelUsername = await store.getSetting("channel_username", null);
+  const text = buildPostText({
+    post: buildMarketText(entries, stamp.time),
+    title: "",
+    sourceLabel: null,
+    channelUsername,
+    includeSource: false
+  });
+  await tg("sendMessage", { chat_id: channelId, text });
+  return { published: true, channelId, assets: entries.map((e) => e.label), warnings };
+}
+
 // cloudflare/src/handlers.js
 var HELP = `\u{1F5DE} Iran Line \u2014 admin commands:
 
@@ -642,6 +764,7 @@ var HELP = `\u{1F5DE} Iran Line \u2014 admin commands:
 /deletesource <id> \u2014 delete source
 /autopublish <on|off> \u2014 auto-publish important news
 /scan \u2014 scan sources now
+/market \u2014 post the market report now
 /queue \u2014 review drafts
 /status \u2014 bot status
 
@@ -738,7 +861,7 @@ ${explainError(item.error)}`);
     }
     return reply(tg, message.chat.id, "\u{1F4E5} Received and processed. Result will appear in /queue or the channel.");
   }
-  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];
+  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/market", "/queue"];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, "\u26D4 Access denied \u2014 admin only.");
     switch (command) {
@@ -809,6 +932,19 @@ ${lines.join("\n\n")}`);
         const stats = await scan(store, tg, env);
         return reply(tg, message.chat.id, `\u2705 Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
       }
+      case "/market": {
+        try {
+          const result = await runMarketReport(store, tg, env);
+          const warnings = result.warnings.length ? `
+
+\u26A0\uFE0F Warnings:
+${result.warnings.join("\n")}` : "";
+          return reply(tg, message.chat.id, `\u2705 Market report posted to the channel.
+Assets: ${result.assets.join(", ")}${warnings}`);
+        } catch (e) {
+          return reply(tg, message.chat.id, `\u26A0\uFE0F Market report failed: ${e.message}`);
+        }
+      }
       case "/queue": {
         const drafts = (await store.listItems()).filter((i) => i.status === "draft").sort((a, b) => b.id - a.id).slice(0, 5);
         if (drafts.length === 0) return reply(tg, message.chat.id, "\u{1F4ED} Draft queue is empty.");
@@ -867,6 +1003,7 @@ var COMMANDS = [
   { command: "deletesource", description: "Delete source" },
   { command: "autopublish", description: "Auto-publish important news (on|off)" },
   { command: "scan", description: "Scan sources now" },
+  { command: "market", description: "Post market report now" },
   { command: "queue", description: "Review drafts" },
   { command: "status", description: "Bot status" }
 ];
@@ -904,8 +1041,17 @@ var worker_default = {
   async scheduled(event, env) {
     const store = createStore(env);
     const { tg } = createTelegram(env);
-    const stats = await scan(store, tg, env);
-    console.log(JSON.stringify(stats));
+    try {
+      if (event.cron === MARKET_CRON) {
+        const result = await runMarketReport(store, tg, env);
+        console.log(JSON.stringify(result));
+      } else {
+        const stats = await scan(store, tg, env);
+        console.log(JSON.stringify(stats));
+      }
+    } catch (e) {
+      console.error("scheduled task failed", { cron: event.cron, error: e.message });
+    }
   }
 };
 export {
