@@ -18,7 +18,7 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 - Strict **admin-only** access; slash command menu; RTL-safe Persian/English text (bot interactions in English, posts in Persian)
 - Telegram-only sources via **forwarding** (text, photos and videos; permanent cooperative channel ingestion via `channel_post` is planned), or **RSS mirrors** via `/addsource`
 - Sources carry **priorities**: international/Middle East outlets higher, state Iranian outlets lower, tech never auto-publishes
-- **Market reports** (deterministic template, no AI needed): scheduled 5× daily at **11:30 / 14:30 / 17:30 / 20:30 / 23:30 Tehran time** — dollar, Tether, gold (18k gram), Emami coin, Bitcoin and Brent oil with **24h change %** and direction emojis, in Persian digits, **no source line**. Admin can post one instantly with **`/market`**
+- **Market reports** (deterministic template, no AI needed): scheduled 5× daily at **11:30 / 14:30 / 17:30 / 20:30 / 23:30 Tehran time** — dollar, Tether, gold (18k gram), Emami coin, Bitcoin and Brent oil with **24h change %**, bold title/ticker names, green/red circle direction indicators, Persian digits, spaced layout, **no source line**. Admin can post one instantly with **`/market`**
 
 ## Documentation
 
@@ -32,7 +32,7 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 
 1. Create a free Cloudflare account → **D1** database → run `cloudflare/schema.sql`
 2. **Workers → Create → Handler Editor** → paste `cloudflare/worker.bundle.js` → Deploy
-3. **Settings → Variables** → D1 binding `DB` + secrets: `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY`, `WEBHOOK_SETUP_KEY`, plus market keys `ARZDIGITAL_API_KEY` (free) and optionally `OILPRICEAPI_KEY` (free)
+3. **Settings → Variables** → D1 binding `DB` + secrets: `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY`, `WEBHOOK_SETUP_KEY`, plus market keys `ARZDIGITAL_API_KEY` (free) and optionally `OILPRICEAPI_KEY` (free); optional LLM fallback: `OPENROUTER_API_KEY`
 4. **Triggers** → crons `*/30 * * * *` (news scan) and `0 8,11,14,17,20 * * *` (market reports, Tehran 11:30–23:30)
 5. Open `https://<worker-url>/register?key=<WEBHOOK_SETUP_KEY>` once (sets webhook + command menu)
 6. In Telegram: `/setup` → forward a channel post → `/autopublish on` → `/scan`

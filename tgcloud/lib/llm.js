@@ -1,4 +1,4 @@
-import { PROVIDERS } from './config.js';
+import { PROVIDERS, DEFAULTS } from './config.js';
 import { buildPrompt, SYSTEM_PROMPT } from './format.js';
 
 function parseAssistantContent(raw, providerName) {
@@ -19,7 +19,11 @@ async function discoverModel({ fetchFn, provider, def, url }) {
   if (discoveredModels.has(cacheKey)) return discoveredModels.get(cacheKey);
   const modelsUrl = url.replace(/\/chat\/completions\/?$/, '/models');
   const res = await fetchFn(modelsUrl, { method: 'GET', headers: { Authorization: `Bearer ${provider.apiKey}` } });
-  if (!res.ok) throw new Error(`${def.name} model discovery HTTP ${res.status}`);
+  if (!res.ok) {
+    const error = new Error(`${def.name} model discovery HTTP ${res.status}`);
+    error.status = res.status;
+    throw error;
+  }
   const data = await res.json();
   const ids = (data?.data || []).map((m) => m.id).filter(Boolean);
   const preferred = ids.find((id) => /gpt-oss|llama|gemma|qwen/i.test(id)) || ids[0];
@@ -63,19 +67,25 @@ async function callProvider({ fetchFn, provider, item }) {
   return { ...parsed, provider: provider.id || provider.provider, model };
 }
 
-export async function generatePost({ fetchFn, providers, item }) {
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function generatePost({ fetchFn, providers, item, sleepFn = defaultSleep }) {
   if (!Array.isArray(providers) || providers.length === 0) {
     throw new Error('No LLM providers configured');
   }
   const errors = [];
   let rateLimited = false;
-  for (const provider of providers) {
+  for (let index = 0; index < providers.length; index += 1) {
+    const provider = providers[index];
     try {
       return await callProvider({ fetchFn, provider, item });
     } catch (e) {
       if (e.status === 429) rateLimited = true;
       errors.push(`${provider.id || provider.provider}: ${e.message}`);
       console.warn('LLM provider failed', { provider: provider.id || provider.provider, error: e.message });
+      if (e.status === 429 && index < providers.length - 1) {
+        await sleepFn(DEFAULTS.llmProviderRetryDelayMs);
+      }
     }
   }
   const error = new Error(`All LLM providers failed -> ${errors.join(' | ')}`);

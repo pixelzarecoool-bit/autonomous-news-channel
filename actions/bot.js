@@ -79,6 +79,8 @@ function llmProvidersFromEnv() {
   groqKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'groq' : `groq-${i + 1}`, provider: 'groq', apiKey: key.trim(), model: process.env.GROQ_MODEL || null }));
   const geminiKeys = [process.env.GEMINI_API_KEY, ...(process.env.GEMINI_API_KEYS || '').split(',')].filter((k) => k && k.trim());
   geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'gemini' : `gemini-${i + 1}`, provider: 'gemini', apiKey: key.trim(), model: process.env.GEMINI_MODEL || null }));
+  const openRouterKeys = [process.env.OPENROUTER_API_KEY, ...(process.env.OPENROUTER_API_KEYS || '').split(',')].filter((k) => k && k.trim());
+  openRouterKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'openrouter' : `openrouter-${i + 1}`, provider: 'openrouter', apiKey: key.trim(), model: process.env.OPENROUTER_MODEL || null }));
   return providers;
 }
 
@@ -241,7 +243,9 @@ async function scan(state) {
     .filter((i) => i.status === 'new')
     .sort((a, b) => a.id - b.id)
     .slice(0, DEFAULTS.pendingPerScan);
-  for (const item of pending) {
+  for (let index = 0; index < pending.length; index += 1) {
+    const item = pending[index];
+    if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
     const result = await processItem(state, item);
     if (result === 'rate_limited') {
       stats.rateLimited = true;

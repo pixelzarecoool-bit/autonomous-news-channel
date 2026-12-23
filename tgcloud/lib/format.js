@@ -25,11 +25,11 @@ export function buildPrompt(item) {
   return `${source}${profile}${link}Headline: ${item.title}\n\nContent:\n${item.content || '(no content provided)'}`;
 }
 
-export function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true }) {
+export function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true, signatureBlankLine = false }) {
   const body = sanitizeHtml(normalizePost(post || title || ''));
   const sourceLine = includeSource && sourceLabel ? `\n\nمنبع: ${sourceLabel}` : '';
   const text = directionSafe(`${body}${sourceLine}`);
-  const signature = channelUsername ? `\n${channelUsername}` : '';
+  const signature = channelUsername ? `${signatureBlankLine ? '\n\n' : '\n'}${channelUsername}` : '';
   return `${text}${signature}`;
 }
 

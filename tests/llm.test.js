@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generatePost } from '../tgcloud/lib/llm.js';
+import { DEFAULTS } from '../tgcloud/lib/config.js';
 
 const item = { title: 'تیتر تست', content: 'متن تست', url: 'https://x.test/1', sourceName: 'Src' };
 
@@ -92,6 +93,38 @@ test('marks rate limiting when a provider returns 429', async () => {
   const fetchFn = async () => ({ ok: false, status: 429, json: async () => ({}) });
   await assert.rejects(
     generatePost({ fetchFn, providers: [{ id: 'k1', provider: 'groq', apiKey: 'x' }], item }),
+    (e) => e.rateLimited === true,
+  );
+});
+
+test('waits before trying OpenRouter after a Groq rate limit', async () => {
+  const delays = [];
+  const urls = [];
+  const fetchFn = async (url) => {
+    urls.push(url);
+    if (url.includes('groq')) return { ok: false, status: 429, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'POST:\nپست جایگزین' } }] }) };
+  };
+  const result = await generatePost({
+    fetchFn,
+    providers: [
+      { id: 'groq', provider: 'groq', apiKey: 'x' },
+      { id: 'openrouter', provider: 'openrouter', apiKey: 'y' },
+    ],
+    item,
+    sleepFn: async (ms) => delays.push(ms),
+  });
+  assert.equal(result.provider, 'openrouter');
+  assert.ok(urls[1].includes('openrouter.ai'));
+  assert.deepEqual(delays, [DEFAULTS.llmProviderRetryDelayMs]);
+});
+
+test('marks rate limiting during model discovery', async () => {
+  const fetchFn = async (url) => url.endsWith('/models')
+    ? { ok: false, status: 429, json: async () => ({}) }
+    : { ok: false, status: 404, json: async () => ({}) };
+  await assert.rejects(
+    generatePost({ fetchFn, providers: [{ id: 'discover-429', provider: 'groq', apiKey: 'x' }], item }),
     (e) => e.rateLimited === true,
   );
 });
