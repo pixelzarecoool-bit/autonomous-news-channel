@@ -31,6 +31,7 @@ Telegram → POST https://<worker-url>/  → worker.fetch
 
 ```
 worker.scheduled → processor.scan
+  0. cleanupStaleItems → delete unapproved items older than 3 days and write expired GUID tombstones
   1. fetch each active RSS source → parseFeed → dedupe by guid → createItem (status=new)
   2. take up to 5 pending items → processItem each:
        generatePost (LLM router with fallback + model auto-discovery)
@@ -51,7 +52,7 @@ worker.scheduled (event.cron === MARKET_CRON) → market.runMarketReport
   2. OilPriceAPI /v1/prices/latest?by_code=BRENT_CRUDE_USD (optional key)
        → Brent in USD; uses `changes["24h"].percent` when provided, otherwise the
          previous day's snapshot in `market_oil_last`; stale/synthetic values produce an admin warning
-  3. buildMarketText → bold title/ticker names, Persian digits, 🟢/🔴/⚪ + ٪, blank lines
+  3. buildMarketText → fully bold 💰 title and bold ticker names, Persian digits, 🟢/🔴/➖ + ٪, blank lines
        → buildPostText(includeSource=false, signatureBlankLine=true) → no منبع line, raw @channel signature
   4. sendMessage to the destination channel
 ```
@@ -71,6 +72,7 @@ tgcloud/lib/                  Pure shared modules — no runtime SDK imports, un
   format.js                   SYSTEM_PROMPT, buildPrompt, buildPostText, approvalKeyboard
   llm.js                      LLM router: fallback across providers + 404 model auto-discovery
   text.js                     directionSafe, sanitizeHtml, normalizePost
+  items.js                    stale-item age/status checks for queue cleanup
   settings.js / admin.js / publisher.js   SDK-bound helpers (Serverless edition only)
 
 cloudflare/src/               Cloudflare Worker runtime (primary)
@@ -93,12 +95,12 @@ tgcloud/handlers, tasks, schema.js, endpoints   Telegram Serverless edition
 ## Data model
 
 **Cloudflare (D1)** — `cloudflare/schema.sql`:
-- `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `auto_publish`, `last_scan`, `market_oil_last` (Brent snapshot for daily change).
-- `items(id INTEGER PK, guid TEXT UNIQUE, data TEXT)` — `data` is the full item JSON (source, title, url, content, post, status, retries, imageUrl, photoFileId, importance, …). Status flow: `new → draft|published|rejected|failed`.
+- `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `auto_publish`, `last_scan`, `market_oil_last` (Brent snapshot for daily change), and `expired:<guid>` tombstones used to prevent deleted stories from being ingested again.
+- `items(id INTEGER PK, guid TEXT UNIQUE, data TEXT)` — `data` is the full item JSON (source, title, url, content, post, status, retries, imageUrl, photoFileId, importance, …). Status flow: `new → draft|published|rejected|failed`; scans delete unapproved items older than three days while retaining published items and GUID tombstones.
 
 **GitHub Actions** — the same shape serialized into `state/state.json`.
 
-**Deduplication**: `guid` = feed `guid` → else `link` → else `sourceId:hash(title)`; forwards use `fwd:hash(origin)`.
+**Deduplication**: `guid` = feed `guid` → else `link` → else `sourceId:hash(title)`; forwards use `fwd:hash(origin)`. Expired GUID tombstones remain authoritative after stale item deletion.
 
 ## Telegram sources
 
@@ -123,8 +125,9 @@ Cron scans only cover RSS sources; Telegram posts arrive via forwarding or (plan
 - **Secrets never in code or chat**: bot token and LLM keys live only in platform secrets (Cloudflare / GitHub Actions / BotFather CLI token).
 - **LLM resilience**: providers are tried in order (Groq → Gemini → optional OpenRouter); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL`/`OPENROUTER_MODEL` override defaults. HTTP 429 rate limits don't burn item retries — the item stays `new` and the scan stops early; rate-limited provider attempts and scan items have a one-second gap, and multiple keys can be supplied as comma-separated `GROQ_API_KEYS`, `GEMINI_API_KEYS`, or `OPENROUTER_API_KEYS` secrets for fallback.
 - **Admin error reports**: scans send the admin a plain-language summary (rate limits, feed errors, failed items with `explainError` hints), and forwarded posts get immediate rate-limit/failure feedback, so the origin of a problem is clear.
-- **Market reports without AI**: prices come from ArzDigital and OilPriceAPI and a fixed Persian template — no LLM call, no neurons, no source line. The title and ticker names use HTML `<b>`; percentages use Persian digits and 🟢/🔴/⚪ circles, with blank lines around the price block and signature. Market schedule lives in **one** cron trigger with comma-separated hours (`0 8,11,14,17,20 * * *` = Tehran 11:30/14:30/17:30/20:30/23:30), keeping the Free plan's cron-trigger quota (5/account) untouched.
+- **Three-day queue retention**: scans remove stale unapproved items (`new`, `draft`, `failed`, `rejected`) and preserve published items. `expired:<guid>` tombstones keep deduplication intact, so cleanup cannot cause old feed stories to be inserted again.
+- **Market reports without AI**: prices come from ArzDigital and OilPriceAPI and a fixed Persian template — no LLM call, no neurons, no source line. The full 💰 title and ticker names use HTML `<b>`; percentages use Persian digits and 🟢/🔴/➖ markers, with blank lines around the price block and signature. Market schedule lives in **one** cron trigger with comma-separated hours (`0 8,11,14,17,20 * * *` = Tehran 11:30/14:30/17:30/20:30/23:30), keeping the Free plan's cron-trigger quota (5/account) untouched.
 
 ## Testing
 
-`npm test` runs `node:test` suites in `tests/` covering the pure libs: RSS/Atom parsing, entity decoding, image extraction, `cleanUrl`, dedup guids, prompt/post formatting, `directionSafe`/`sanitizeHtml`/`normalizePost`, LLM fallback and model discovery, publish-decision logic, state roundtrip, and the market report template/formatting (`tests/market.test.js`). Runtime modules (D1/Telegram bound) are syntax-checked and verified live after deploy via Worker logs.
+`npm test` runs `node:test` suites in `tests/` covering the pure libs: RSS/Atom parsing, entity decoding, image extraction, `cleanUrl`, dedup guids, prompt/post formatting, `directionSafe`/`sanitizeHtml`/`normalizePost`, LLM fallback and model discovery, publish-decision logic, state roundtrip, stale-item cleanup (`tests/items.test.js`), and the market report template/formatting (`tests/market.test.js`). Runtime modules (D1/Telegram bound) are syntax-checked and verified live after deploy via Worker logs.

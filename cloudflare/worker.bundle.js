@@ -42,7 +42,8 @@ var DEFAULTS = {
   pendingPerScan: 5,
   feedItemLimit: 10,
   llmRequestDelayMs: 1e3,
-  llmProviderRetryDelayMs: 1e3
+  llmProviderRetryDelayMs: 1e3,
+  staleItemMaxAgeMs: 3 * 24 * 3600 * 1e3
 };
 
 // cloudflare/src/store.js
@@ -77,7 +78,9 @@ function createStore(env) {
   }
   async function getItemByGuid(guid) {
     const row = await DB.prepare("SELECT id, data FROM items WHERE guid = ?").bind(guid).first();
-    return row ? rowToItem(row) : null;
+    if (row) return rowToItem(row);
+    const expired = await getSetting(`expired:${guid}`, false);
+    return expired ? { guid, status: "expired" } : null;
   }
   async function getItemById(id) {
     const row = await DB.prepare("SELECT id, data FROM items WHERE id = ?").bind(id).first();
@@ -93,7 +96,10 @@ function createStore(env) {
     const { id, ...data } = item;
     await DB.prepare("UPDATE items SET data = ? WHERE id = ?").bind(JSON.stringify(data), id).run();
   }
-  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getItemById, createItem, updateItem };
+  async function deleteItem(id) {
+    await DB.prepare("DELETE FROM items WHERE id = ?").bind(id).run();
+  }
+  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getItemById, createItem, updateItem, deleteItem };
 }
 
 // cloudflare/src/telegram.js
@@ -468,6 +474,14 @@ async function generatePost({ fetchFn, providers, item, sleepFn = defaultSleep }
   throw error;
 }
 
+// tgcloud/lib/items.js
+var STALE_ITEM_STATUSES = /* @__PURE__ */ new Set(["new", "draft", "failed", "rejected"]);
+function isStaleItem(item, now, maxAgeMs) {
+  if (!STALE_ITEM_STATUSES.has(item?.status)) return false;
+  const createdAt = Date.parse(item?.createdAt);
+  return Number.isFinite(createdAt) && createdAt <= now - maxAgeMs;
+}
+
 // cloudflare/src/channel.js
 async function fetchUsername(tg, chatId) {
   try {
@@ -583,8 +597,25 @@ ${item.post}`, approvalKeyboard(item.id));
   await store.updateItem(item);
   return "done";
 }
+async function cleanupStaleItems(store, now = Date.now()) {
+  const items = await store.listItems();
+  const stale = items.filter((item) => isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs));
+  let cleaned = 0;
+  for (const item of stale) {
+    if (item.guid) await store.setSetting(`expired:${item.guid}`, true);
+    await store.deleteItem(item.id);
+    cleaned += 1;
+  }
+  return cleaned;
+}
 async function scan(store, tg, env) {
-  const stats = { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, errors: [] };
+  let cleaned = 0;
+  try {
+    cleaned = await cleanupStaleItems(store);
+  } catch (e) {
+    console.error("stale item cleanup failed", { error: e.message });
+  }
+  const stats = { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, errors: [] };
   const sources = (await store.getSources()).filter((s) => s.type === "rss" && s.active !== false);
   for (const source of sources) {
     try {
@@ -629,6 +660,7 @@ async function scan(store, tg, env) {
     if (item.status !== "new") stats.processed += 1;
   }
   const notices = [];
+  if (stats.cleaned > 0) notices.push(`\u{1F9F9} Removed ${stats.cleaned} stale item(s) older than 3 days.`);
   if (stats.rateLimited) notices.push(`\u26A0\uFE0F ${explainError("HTTP 429")}`);
   for (const error of stats.errors) notices.push(`\u274C Feed: ${error}`);
   for (const item of pending) {
@@ -659,7 +691,7 @@ function formatNumber(value, maxFractionDigits = 0) {
 function changeText(pct) {
   if (typeof pct !== "number" || !Number.isFinite(pct)) return "";
   const rounded = Math.round(pct * 10) / 10;
-  const emoji = rounded > 0 ? "\u{1F7E2}" : rounded < 0 ? "\u{1F534}" : "\u26AA";
+  const emoji = rounded > 0 ? "\u{1F7E2}" : rounded < 0 ? "\u{1F534}" : "\u2796";
   const num = formatNumber(Math.abs(rounded), 1);
   return `${emoji} ${num}\u066A`;
 }
@@ -668,7 +700,7 @@ function tehranStamp(now = /* @__PURE__ */ new Date()) {
   return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
 }
 function buildMarketText(entries, timeLabel) {
-  const lines = [`\u{1F4B0} <b>\u06AF\u0632\u0627\u0631\u0634 \u0628\u0627\u0632\u0627\u0631 | ${timeLabel}</b>`, ""];
+  const lines = [`<b>\u{1F4B0} \u06AF\u0632\u0627\u0631\u0634 \u0628\u0627\u0632\u0627\u0631 | ${timeLabel}</b>`, ""];
   for (const entry of entries) {
     const digits = entry.unit === "\u062F\u0644\u0627\u0631" ? 2 : 0;
     const change = changeText(entry.changePct);

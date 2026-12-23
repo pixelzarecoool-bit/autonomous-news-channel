@@ -15,7 +15,7 @@ Full documentation (keep it updated with every change):
 
 | Path | What it is |
 |---|---|
-| `tgcloud/lib/` | **Pure shared modules** — `config.js`, `rss.js`, `format.js`, `llm.js`, `text.js`. No runtime SDK imports; unit tested. |
+| `tgcloud/lib/` | **Pure shared modules** — `config.js`, `rss.js`, `format.js`, `llm.js`, `text.js`, `items.js`. No runtime SDK imports; unit tested. |
 | `tgcloud/` | Telegram Serverless edition (schema, handlers, tasks) — optional runtime |
 | `cloudflare/src/` | Cloudflare Worker runtime (primary): `worker.js`, `store.js` (D1), `telegram.js`, `processor.js`, `handlers.js`, `publisher.js`, `channel.js`, `market.js` |
 | `cloudflare/worker.bundle.js` | Single-file esbuild bundle deployed to the dashboard — **rebuild after any src/lib change** |
@@ -25,11 +25,12 @@ Full documentation (keep it updated with every change):
 
 ## Rules that bite
 
-- **Pure libs stay pure**: nothing in `tgcloud/lib/{config,rss,format,llm,text}.js` may import `sdk` or runtime-specific modules — tests and all runtimes depend on that.
+- **Pure libs stay pure**: nothing in `tgcloud/lib/{config,rss,format,llm,text,items}.js` may import `sdk` or runtime-specific modules — tests and all runtimes depend on that.
 - **Telegram formatting**: sends use `parse_mode: HTML`; only `<b>` tags are allowed (`sanitizeHtml` escapes everything else). `directionSafe` isolates Latin/digit runs while skipping tags/entities; `normalizePost` merges emoji-only first lines.
 - **No source links in posts**: sources appear only as `منبع: <label>` text plus the `@channel` signature; URLs are internal only (dedup, image lookup).
-- **Market reports are deterministic, not AI**: `cloudflare/src/market.js` builds a fixed Persian template (no LLM, no Workers AI neurons). Data: ArzDigital (`ARZDIGITAL_API_KEY`) for dollar/gold/Emami/BTC/Tether with `price_irt` and `change_irt_24h` in one call, OilPriceAPI (`OILPRICEAPI_KEY`, optional) for Brent using `changes["24h"].percent` when available. Market posts have **no `منبع:` line**, bold title/ticker names, Persian digits, 🟢/🔴/⚪ percentages, blank lines around the price block and signature, and keep the raw `@channel` signature. Market cron: `0 8,11,14,17,20 * * *` (Tehran 11:30/14:30/17:30/20:30/23:30); routed in `worker.scheduled` by `event.cron`.
+- **Market reports are deterministic, not AI**: `cloudflare/src/market.js` builds a fixed Persian template (no LLM, no Workers AI neurons). Data: ArzDigital (`ARZDIGITAL_API_KEY`) for dollar/gold/Emami/BTC/Tether with `price_irt` and `change_irt_24h` in one call, OilPriceAPI (`OILPRICEAPI_KEY`, optional) for Brent using `changes["24h"].percent` when available. Market posts have **no `منبع:` line**, a fully bold 💰 title and bold ticker names, Persian digits, 🟢/🔴/➖ markers, blank lines around the price block and signature, and keep the raw `@channel` signature. Market cron: `0 8,11,14,17,20 * * *` (Tehran 11:30/14:30/17:30/20:30/23:30); routed in `worker.scheduled` by `event.cron`.
 - **LLM rate limits**: Groq, Gemini, and optional OpenRouter keys are tried in order. Rate-limited provider attempts wait one second, scans wait one second between items, and items remain queued after 429. Optional fallback secrets: `OPENROUTER_API_KEY` / `OPENROUTER_API_KEYS` (and `OPENROUTER_MODEL`).
+- **Stale queue cleanup**: scans delete unapproved `new`, `draft`, `failed`, and `rejected` items older than three days, preserve published items, and write `expired:<guid>` tombstones so deleted stories cannot be ingested again.
 - **Secrets**: never commit or paste tokens/keys — platform secrets only.
 - **Every PR must update docs** (README, `docs/`, `AGENTS.md`) — see `.github/PULL_REQUEST_TEMPLATE.md`.
 - **Verify before pushing**: `npm test`, rebuild the bundle with esbuild, `node --check` runtime files.

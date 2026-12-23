@@ -19,6 +19,8 @@ npm test
 
 Runs `node --test` over `tests/`. Pure shared libs live in `tgcloud/lib/` and must stay free of runtime SDK imports so tests and all runtimes can use them. Add tests for every change to those libs.
 
+Scans automatically delete unapproved `new`, `draft`, `failed`, and `rejected` items older than **three days**. Published items are preserved, and `expired:<guid>` tombstones prevent deleted stories from being ingested again; no schema migration is required.
+
 ## Building the Cloudflare bundle
 
 ```bash

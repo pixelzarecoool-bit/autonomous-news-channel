@@ -12,10 +12,10 @@ test('formatNumber uses Persian digits and separators', () => {
   assert.equal(formatNumber(90.6, 2), '۹۰٫۶');
 });
 
-test('changeText shows direction circles and Persian percent without signs', () => {
+test('changeText shows direction markers and Persian percent without signs', () => {
   assert.equal(changeText(-0.8), '🔴 ۰٫۸٪');
   assert.equal(changeText(1.25), '🟢 ۱٫۳٪');
-  assert.equal(changeText(0), '⚪ ۰٪');
+  assert.equal(changeText(0), '➖ ۰٪');
   assert.equal(changeText(null), '');
   assert.equal(changeText(Number.NaN), '');
 });
@@ -32,7 +32,7 @@ test('buildMarketText renders a Persian template with no source line', () => {
     { emoji: '🛢', label: 'نفت برنت', price: 90.6, unit: 'دلار', changePct: null },
   ], '11:30');
   const lines = text.split('\n');
-  assert.equal(lines[0], '💰 <b>گزارش بازار | 11:30</b>');
+  assert.equal(lines[0], '<b>💰 گزارش بازار | 11:30</b>');
   assert.equal(lines[1], '');
   assert.equal(lines[2], '💵 <b>دلار</b>: ۲۸۷٬۹۲۰ تومان 🔴 ۰٫۸٪');
   assert.equal(lines[3], '🛢 <b>نفت برنت</b>: ۹۰٫۶ دلار');

@@ -4,6 +4,7 @@ import { approvalKeyboard } from '../../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../../tgcloud/lib/text.js';
 import { explainError } from '../../tgcloud/lib/errors.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
+import { isStaleItem } from '../../tgcloud/lib/items.js';
 import { publishItem } from './publisher.js';
 import { resolveChannelUsername } from './channel.js';
 
@@ -102,8 +103,26 @@ export async function processItem(store, tg, env, item) {
   return 'done';
 }
 
+export async function cleanupStaleItems(store, now = Date.now()) {
+  const items = await store.listItems();
+  const stale = items.filter((item) => isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs));
+  let cleaned = 0;
+  for (const item of stale) {
+    if (item.guid) await store.setSetting(`expired:${item.guid}`, true);
+    await store.deleteItem(item.id);
+    cleaned += 1;
+  }
+  return cleaned;
+}
+
 export async function scan(store, tg, env) {
-  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, errors: [] };
+  let cleaned = 0;
+  try {
+    cleaned = await cleanupStaleItems(store);
+  } catch (e) {
+    console.error('stale item cleanup failed', { error: e.message });
+  }
+  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, errors: [] };
   const sources = (await store.getSources()).filter((s) => s.type === 'rss' && s.active !== false);
   for (const source of sources) {
     try {
@@ -151,6 +170,7 @@ export async function scan(store, tg, env) {
     if (item.status !== 'new') stats.processed += 1;
   }
   const notices = [];
+  if (stats.cleaned > 0) notices.push(`🧹 Removed ${stats.cleaned} stale item(s) older than 3 days.`);
   if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
   for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
   for (const item of pending) {

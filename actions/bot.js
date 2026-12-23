@@ -8,6 +8,7 @@ import { buildPostText, approvalKeyboard } from '../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
 import { DEFAULT_SOURCES, DEFAULTS, mergeSources } from '../tgcloud/lib/config.js';
+import { isStaleItem } from '../tgcloud/lib/items.js';
 
 const STATE_PATH = process.env.STATE_PATH || 'state/state.json';
 const DRY_RUN = process.env.DRY_RUN === '1';
@@ -41,6 +42,7 @@ function defaultState() {
     updateOffset: 0,
     nextItemId: 1,
     items: {},
+    expiredGuids: {},
     lastScan: null,
   };
 }
@@ -204,7 +206,16 @@ async function processItem(state, item) {
 }
 
 async function scan(state) {
-  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, errors: [] };
+  const now = Date.now();
+  if (!state.expiredGuids) state.expiredGuids = {};
+  let cleaned = 0;
+  for (const [guid, item] of Object.entries(state.items)) {
+    if (!isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs)) continue;
+    if (item.guid) state.expiredGuids[item.guid] = true;
+    delete state.items[guid];
+    cleaned += 1;
+  }
+  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, errors: [] };
   const active = state.sources.filter((s) => s.type === 'rss' && s.active !== false);
   for (const source of active) {
     try {
@@ -215,7 +226,7 @@ async function scan(state) {
       stats.fetched += feedItems.length;
       for (const item of feedItems) {
         const guid = itemGuid(item, source.id);
-        if (state.items[guid]) continue;
+        if (state.items[guid] || state.expiredGuids?.[guid]) continue;
         const id = state.nextItemId++;
         state.items[guid] = {
           id,
@@ -254,6 +265,7 @@ async function scan(state) {
     if (item.status !== 'new') stats.processed += 1;
   }
   const notices = [];
+  if (stats.cleaned > 0) notices.push(`🧹 Removed ${stats.cleaned} stale item(s) older than 3 days.`);
   if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
   for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
   for (const item of pending) {
@@ -341,7 +353,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
     }
     const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? 'unknown'}:${origin.message_id ?? message.message_id}`;
     const guid = `fwd:${hashText(originKey)}`;
-    if (state.items[guid]) return reply(message.chat.id, '🔁 This post was already registered.');
+    if (state.items[guid] || state.expiredGuids?.[guid]) return reply(message.chat.id, '🔁 This post was already registered.');
     const id = state.nextItemId++;
     state.items[guid] = {
       id,

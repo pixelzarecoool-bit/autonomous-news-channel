@@ -19,7 +19,7 @@ export function formatNumber(value, maxFractionDigits = 0) {
 export function changeText(pct) {
   if (typeof pct !== 'number' || !Number.isFinite(pct)) return '';
   const rounded = Math.round(pct * 10) / 10;
-  const emoji = rounded > 0 ? '🟢' : rounded < 0 ? '🔴' : '⚪';
+  const emoji = rounded > 0 ? '🟢' : rounded < 0 ? '🔴' : '➖';
   const num = formatNumber(Math.abs(rounded), 1);
   return `${emoji} ${num}٪`;
 }
@@ -30,7 +30,7 @@ export function tehranStamp(now = new Date()) {
 }
 
 export function buildMarketText(entries, timeLabel) {
-  const lines = [`💰 <b>گزارش بازار | ${timeLabel}</b>`, ''];
+  const lines = [`<b>💰 گزارش بازار | ${timeLabel}</b>`, ''];
   for (const entry of entries) {
     const digits = entry.unit === 'دلار' ? 2 : 0;
     const change = changeText(entry.changePct);
