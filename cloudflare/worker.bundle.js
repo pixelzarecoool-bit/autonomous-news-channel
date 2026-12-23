@@ -227,6 +227,16 @@ function classifyForward({ origin, channelId }) {
   return "news";
 }
 
+// tgcloud/lib/errors.js
+function explainError(message) {
+  const m = String(message || "");
+  if (m.includes("429")) return "Rate limit or quota reached \u2014 add more API keys (GROQ_API_KEYS) or wait and retry.";
+  if (m.includes("401") || m.includes("403")) return "API key may be invalid or revoked \u2014 check your platform secrets.";
+  if (m.includes("404")) return "Model or endpoint not found \u2014 auto-discovery will retry; check GROQ_MODEL if you set one.";
+  if (m.includes("HTTP")) return "The source or API returned an HTTP error \u2014 check the URL or service status.";
+  return "Unexpected error \u2014 check the Worker logs for details.";
+}
+
 // tgcloud/lib/text.js
 var LRI = "\u2066";
 var PDI = "\u2069";
@@ -258,8 +268,8 @@ var SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for "Ira
 Format rules:
 - Write in natural, fluent, friendly Persian.
 - Start with 1 to 3 relevant emojis or flags that match the news (for example \u{1F6A8} for breaking news, \u{1F1FA}\u{1F1F8}\u{1F4A5}\u{1F1EE}\u{1F1F7} for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space \u2014 never on a separate line. Never use more than 3 emojis.
-- First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags).
-- Then vary length deliberately per item, like top Telegram channels: for some items output ONLY the emoji + bold headline; for others the headline plus 1 short paragraph (1-2 sentences); for major news the headline plus up to 2 short paragraphs and one short analytical sentence about why it matters. Keep every post concise and friendly.
+- First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags). Rewrite the headline in a friendly, attention-triggering Telegram style \u2014 do NOT copy the original feed title.
+- Length: about 75% of posts must be ONLY the emoji + bold headline. The other ~25% must be the headline plus ONE really brief paragraph (1-2 short sentences) that continues the hook in the same informal, attention-triggering tone. Decide per item from the content. Never add analysis, opinions or extra sections.
 - Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
 
 Importance rules:
@@ -420,7 +430,9 @@ async function callProvider({ fetchFn, provider, item }) {
       const discovered = await discoverModel({ fetchFn, provider, def, url });
       return callProvider({ fetchFn, provider: { ...provider, model: discovered }, item });
     }
-    throw new Error(`${def.name} HTTP ${res.status}`);
+    const error = new Error(`${def.name} HTTP ${res.status}`);
+    error.status = res.status;
+    throw error;
   }
   const data = await res.json();
   const parsed = parseAssistantContent(data?.choices?.[0]?.message?.content, def.name);
@@ -431,15 +443,19 @@ async function generatePost({ fetchFn, providers, item }) {
     throw new Error("No LLM providers configured");
   }
   const errors = [];
+  let rateLimited = false;
   for (const provider of providers) {
     try {
       return await callProvider({ fetchFn, provider, item });
     } catch (e) {
+      if (e.status === 429) rateLimited = true;
       errors.push(`${provider.id || provider.provider}: ${e.message}`);
       console.warn("LLM provider failed", { provider: provider.id || provider.provider, error: e.message });
     }
   }
-  throw new Error(`All LLM providers failed -> ${errors.join(" | ")}`);
+  const error = new Error(`All LLM providers failed -> ${errors.join(" | ")}`);
+  error.rateLimited = rateLimited;
+  throw error;
 }
 
 // cloudflare/src/channel.js
@@ -467,8 +483,10 @@ async function resolveChannelUsername(store, tg, channelId) {
 // cloudflare/src/processor.js
 function llmProvidersFromEnv(env) {
   const providers = [];
-  if (env.GROQ_API_KEY) providers.push({ id: "groq", provider: "groq", apiKey: env.GROQ_API_KEY, model: env.GROQ_MODEL || null });
-  if (env.GEMINI_API_KEY) providers.push({ id: "gemini", provider: "gemini", apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL || null });
+  const groqKeys = [env.GROQ_API_KEY, ...(env.GROQ_API_KEYS || "").split(",")].filter((k) => k && k.trim());
+  groqKeys.forEach((key, i) => providers.push({ id: i === 0 ? "groq" : `groq-${i + 1}`, provider: "groq", apiKey: key.trim(), model: env.GROQ_MODEL || null }));
+  const geminiKeys = [env.GEMINI_API_KEY, ...(env.GEMINI_API_KEYS || "").split(",")].filter((k) => k && k.trim());
+  geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? "gemini" : `gemini-${i + 1}`, provider: "gemini", apiKey: key.trim(), model: env.GEMINI_MODEL || null }));
   return providers;
 }
 async function notifyAdmins(store, tg, text, replyMarkup) {
@@ -507,11 +525,11 @@ function shouldPublishDirectly({ item, autoPublish, channelId }) {
   return Boolean(autoPublish && channelId && item.sourceId !== "forward" && item.importance === "high");
 }
 async function processItem(store, tg, env, item) {
-  if (item.status !== "new") return;
+  if (item.status !== "new") return "skipped";
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log("no LLM keys configured, leaving item new", { itemId: item.id });
-    return;
+    return "skipped";
   }
   try {
     const { text, importance } = await generatePost({
@@ -539,12 +557,19 @@ async function processItem(store, tg, env, item) {
 ${item.post}`, approvalKeyboard(item.id));
     }
   } catch (e) {
+    if (e.rateLimited || String(e.message).includes("HTTP 429")) {
+      item.error = "LLM rate limited; will retry on a later run";
+      console.warn("process rate limited", { itemId: item.id });
+      await store.updateItem(item);
+      return "rate_limited";
+    }
     item.retries = (item.retries || 0) + 1;
     item.error = String(e.message || e).slice(0, 500);
     if (item.retries >= DEFAULTS.maxRetries) item.status = "failed";
     console.error("process failed", { itemId: item.id, error: e.message });
   }
   await store.updateItem(item);
+  return "done";
 }
 async function scan(store, tg, env) {
   const stats = { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, errors: [] };
@@ -582,11 +607,163 @@ async function scan(store, tg, env) {
   }
   const pending = (await store.listItems()).filter((i) => i.status === "new").sort((a, b) => a.id - b.id).slice(0, DEFAULTS.pendingPerScan);
   for (const item of pending) {
-    await processItem(store, tg, env, item);
+    const result = await processItem(store, tg, env, item);
+    if (result === "rate_limited") {
+      stats.rateLimited = true;
+      break;
+    }
     if (item.status !== "new") stats.processed += 1;
+  }
+  const notices = [];
+  if (stats.rateLimited) notices.push(`\u26A0\uFE0F ${explainError("HTTP 429")}`);
+  for (const error of stats.errors) notices.push(`\u274C Feed: ${error}`);
+  for (const item of pending) {
+    if (item.status === "failed") notices.push(`\u274C Item #${item.id}: ${item.error} \u2014 ${explainError(item.error)}`);
+  }
+  if (notices.length > 0) {
+    await notifyAdmins(store, tg, `\u{1F4CA} Scan report \u2014 ${stats.inserted} new, ${stats.processed} processed
+
+${notices.join("\n")}`);
   }
   await store.setSetting("last_scan", stats);
   return stats;
+}
+
+// cloudflare/src/market.js
+var MARKET_CRON = "0 8,11,14,17,20 * * *";
+var ARZ_SLUGS = ["united-states-dollar", "gold-gerami-18", "emami-gold"];
+function formatNumber(value, maxFractionDigits = 0) {
+  return Number(value).toLocaleString("fa-IR", { maximumFractionDigits: maxFractionDigits });
+}
+function changeText(pct) {
+  if (typeof pct !== "number" || !Number.isFinite(pct)) return "";
+  const rounded = Math.round(pct * 10) / 10;
+  const emoji = rounded > 0 ? "\u{1F4C8}" : rounded < 0 ? "\u{1F4C9}" : "\u2796";
+  const num = formatNumber(Math.abs(rounded), 1);
+  return `${emoji} ${num}\u066A`;
+}
+function tehranStamp(now = /* @__PURE__ */ new Date()) {
+  const iso = new Date(now.getTime() + 3.5 * 3600 * 1e3).toISOString();
+  return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
+}
+function buildMarketText(entries, timeLabel) {
+  const lines = [`\u{1F4B0} \u06AF\u0632\u0627\u0631\u0634 \u0628\u0627\u0632\u0627\u0631 \u2014 ${timeLabel}`];
+  for (const entry of entries) {
+    const digits = entry.unit === "\u062F\u0644\u0627\u0631" ? 2 : 0;
+    const change = changeText(entry.changePct);
+    lines.push(`${entry.emoji} ${entry.label}: ${formatNumber(entry.price, digits)} ${entry.unit}${change ? ` ${change}` : ""}`);
+  }
+  return lines.join("\n");
+}
+function parseOilResponse(payload) {
+  const oil = payload?.data;
+  if (payload?.status !== "success" || !oil || !Number.isFinite(oil.price)) {
+    throw new Error("OilPriceAPI: unexpected response.");
+  }
+  if (typeof oil.code === "string" && oil.code.toUpperCase() !== "BRENT_CRUDE_USD") {
+    throw new Error("OilPriceAPI: unexpected commodity.");
+  }
+  const apiChange = oil.changes?.["24h"]?.percent;
+  const stale = oil.stale === true || oil.synthetic === true || oil.data_status === "stale" || oil.freshness?.status === "stale";
+  return {
+    price: oil.price,
+    changePct: Number.isFinite(apiChange) ? apiChange : null,
+    warning: stale ? "Brent price may be delayed (source flagged it stale/synthetic)." : null
+  };
+}
+async function fetchArzDigital(env, entries) {
+  if (!env.ARZDIGITAL_API_KEY) return { dollarRate: null, warning: "ARZDIGITAL_API_KEY secret is not set \u2014 dollar/gold/coin skipped." };
+  const res = await fetch(`https://api.arzdigital.com/v1/prices?slugs=${ARZ_SLUGS.join(",")}`, {
+    headers: { "X-API-Key": env.ARZDIGITAL_API_KEY }
+  });
+  if (!res.ok) throw new Error(`ArzDigital HTTP ${res.status}`);
+  const payload = await res.json();
+  const data = payload?.data || {};
+  let dollarRate = null;
+  const dollar = data["united-states-dollar"];
+  if (dollar && Number.isFinite(dollar.price_irt)) {
+    dollarRate = dollar.price_irt;
+    entries.push({ emoji: "\u{1F4B5}", label: "\u062F\u0644\u0627\u0631", price: dollar.price_irt, unit: "\u062A\u0648\u0645\u0627\u0646", changePct: dollar.change_irt_24h });
+  }
+  const gold = data["gold-gerami-18"];
+  if (gold && Number.isFinite(gold.price_irt)) {
+    entries.push({ emoji: "\u{1F49B}", label: "\u0637\u0644\u0627 (\u06AF\u0631\u0645 \u06F1\u06F8)", price: gold.price_irt, unit: "\u062A\u0648\u0645\u0627\u0646", changePct: gold.change_irt_24h });
+  }
+  const emami = data["emami-gold"];
+  if (emami && Number.isFinite(emami.price_irt)) {
+    entries.push({ emoji: "\u{1FA99}", label: "\u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC", price: emami.price_irt, unit: "\u062A\u0648\u0645\u0627\u0646", changePct: emami.change_irt_24h });
+  }
+  return { dollarRate, warning: null };
+}
+async function fetchCrypto(entries, dollarRate) {
+  const res = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,tether&vs_currencies=usd&include_24h_change=true");
+  if (!res.ok) throw new Error(`CoinGecko HTTP ${res.status}`);
+  const data = await res.json();
+  const assets = [
+    { key: "bitcoin", emoji: "\u20BF", label: "\u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646" },
+    { key: "tether", emoji: "\u{1F4B2}", label: "\u062A\u062A\u0631" }
+  ];
+  for (const asset of assets) {
+    const usd = data?.[asset.key]?.usd;
+    if (!Number.isFinite(usd)) continue;
+    const changePct = data?.[asset.key]?.usd_24h_change;
+    entries.push(dollarRate ? { emoji: asset.emoji, label: asset.label, price: usd * dollarRate, unit: "\u062A\u0648\u0645\u0627\u0646", changePct } : { emoji: asset.emoji, label: asset.label, price: usd, unit: "\u062F\u0644\u0627\u0631", changePct });
+  }
+}
+async function fetchOil(store, env, entries, stamp) {
+  if (!env.OILPRICEAPI_KEY) return "OILPRICEAPI_KEY secret is not set \u2014 Brent oil skipped.";
+  const res = await fetch("https://api.oilpriceapi.com/v1/prices/latest?by_code=BRENT_CRUDE_USD", {
+    headers: { Authorization: `Token ${env.OILPRICEAPI_KEY}` }
+  });
+  if (!res.ok) throw new Error(`OilPriceAPI HTTP ${res.status}`);
+  const payload = await res.json();
+  const parsed = parseOilResponse(payload);
+  const prev = await store.getSetting("market_oil_last", null);
+  const fallbackChangePct = prev && Number.isFinite(prev.price) && prev.date !== stamp.date ? (parsed.price - prev.price) / prev.price * 100 : null;
+  const changePct = parsed.changePct ?? fallbackChangePct;
+  entries.push({ emoji: "\u{1F6E2}", label: "\u0646\u0641\u062A \u0628\u0631\u0646\u062A", price: parsed.price, unit: "\u062F\u0644\u0627\u0631", changePct });
+  await store.setSetting("market_oil_last", { date: stamp.date, price: parsed.price });
+  return parsed.warning;
+}
+async function runMarketReport(store, tg, env) {
+  const channelId = await store.getSetting("channel_id", null);
+  if (channelId === null) throw new Error("Destination channel is not set. Use /setchannel first.");
+  const stamp = tehranStamp();
+  const entries = [];
+  const warnings = [];
+  try {
+    const { dollarRate, warning } = await fetchArzDigital(env, entries);
+    if (warning) warnings.push(warning);
+    try {
+      await fetchCrypto(entries, dollarRate);
+    } catch (e) {
+      warnings.push(`CoinGecko: ${e.message}`);
+    }
+  } catch (e) {
+    warnings.push(`ArzDigital: ${e.message}`);
+    try {
+      await fetchCrypto(entries, null);
+    } catch (e2) {
+      warnings.push(`CoinGecko: ${e2.message}`);
+    }
+  }
+  try {
+    const warning = await fetchOil(store, env, entries, stamp);
+    if (warning) warnings.push(warning);
+  } catch (e) {
+    warnings.push(`OilPriceAPI: ${e.message}`);
+  }
+  if (entries.length === 0) throw new Error(`No market data available. ${warnings.join(" | ")}`);
+  const channelUsername = await store.getSetting("channel_username", null);
+  const text = buildPostText({
+    post: buildMarketText(entries, stamp.time),
+    title: "",
+    sourceLabel: null,
+    channelUsername,
+    includeSource: false
+  });
+  await tg("sendMessage", { chat_id: channelId, text });
+  return { published: true, channelId, assets: entries.map((e) => e.label), warnings };
 }
 
 // cloudflare/src/handlers.js
@@ -602,6 +779,7 @@ var HELP = `\u{1F5DE} Iran Line \u2014 admin commands:
 /deletesource <id> \u2014 delete source
 /autopublish <on|off> \u2014 auto-publish important news
 /scan \u2014 scan sources now
+/market \u2014 post the market report now
 /queue \u2014 review drafts
 /status \u2014 bot status
 
@@ -688,10 +866,17 @@ Last scan: ${last ? `${last.time} \u2014 new: ${last.inserted}, errors: ${last.e
       retries: 0,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     });
-    await processItem(store, tg, env, item);
+    const result = await processItem(store, tg, env, item);
+    if (result === "rate_limited") {
+      return reply(tg, message.chat.id, "\u23F3 AI provider rate limit reached. This post will be processed automatically on a later run.");
+    }
+    if (item.status === "failed") {
+      return reply(tg, message.chat.id, `\u26A0\uFE0F Could not process this post: ${item.error}
+${explainError(item.error)}`);
+    }
     return reply(tg, message.chat.id, "\u{1F4E5} Received and processed. Result will appear in /queue or the channel.");
   }
-  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];
+  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/market", "/queue"];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, "\u26D4 Access denied \u2014 admin only.");
     switch (command) {
@@ -762,6 +947,19 @@ ${lines.join("\n\n")}`);
         const stats = await scan(store, tg, env);
         return reply(tg, message.chat.id, `\u2705 Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
       }
+      case "/market": {
+        try {
+          const result = await runMarketReport(store, tg, env);
+          const warnings = result.warnings.length ? `
+
+\u26A0\uFE0F Warnings:
+${result.warnings.join("\n")}` : "";
+          return reply(tg, message.chat.id, `\u2705 Market report posted to the channel.
+Assets: ${result.assets.join(", ")}${warnings}`);
+        } catch (e) {
+          return reply(tg, message.chat.id, `\u26A0\uFE0F Market report failed: ${e.message}`);
+        }
+      }
       case "/queue": {
         const drafts = (await store.listItems()).filter((i) => i.status === "draft").sort((a, b) => b.id - a.id).slice(0, 5);
         if (drafts.length === 0) return reply(tg, message.chat.id, "\u{1F4ED} Draft queue is empty.");
@@ -820,6 +1018,7 @@ var COMMANDS = [
   { command: "deletesource", description: "Delete source" },
   { command: "autopublish", description: "Auto-publish important news (on|off)" },
   { command: "scan", description: "Scan sources now" },
+  { command: "market", description: "Post market report now" },
   { command: "queue", description: "Review drafts" },
   { command: "status", description: "Bot status" }
 ];
@@ -857,8 +1056,17 @@ var worker_default = {
   async scheduled(event, env) {
     const store = createStore(env);
     const { tg } = createTelegram(env);
-    const stats = await scan(store, tg, env);
-    console.log(JSON.stringify(stats));
+    try {
+      if (event.cron === MARKET_CRON) {
+        const result = await runMarketReport(store, tg, env);
+        console.log(JSON.stringify(result));
+      } else {
+        const stats = await scan(store, tg, env);
+        console.log(JSON.stringify(stats));
+      }
+    } catch (e) {
+      console.error("scheduled task failed", { cron: event.cron, error: e.message });
+    }
   }
 };
 export {

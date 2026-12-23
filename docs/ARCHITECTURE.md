@@ -8,7 +8,7 @@ The bot scans news sources, rewrites stories with an LLM in Persian, rates their
 
 | Runtime | Trigger model | State | Status |
 |---|---|---|---|
-| **Cloudflare Workers** (`cloudflare/`) | Telegram **webhook** (instant) + **cron** scans every 30 min | **D1** database | Primary / recommended |
+| **Cloudflare Workers** (`cloudflare/`) | Telegram **webhook** (instant) + **cron** news scans every 30 min + **cron** market reports 5× daily | **D1** database | Primary / recommended |
 | **GitHub Actions** (`actions/bot.js`) | Scheduled workflows: scan every 30 min, poll every 10 min | Git commit to `state/state.json` on `main` | Alternative (disabled when Cloudflare is live — avoids webhook/getUpdates conflict and double posting) |
 | **Telegram Serverless** (`tgcloud/handlers`, `tgcloud/tasks`) | Platform handlers + cron schedules | Platform database | Optional, if Serverless becomes available on the bot |
 
@@ -42,6 +42,24 @@ worker.scheduled → processor.scan
   3. store last_scan stats in settings
 ```
 
+### Cloudflare — scheduled market report (cron `0 8,11,14,17,20 * * *`)
+
+```
+worker.scheduled (event.cron === MARKET_CRON) → market.runMarketReport
+  1. ArzDigital /v1/prices (X-API-Key) → dollar, 18k gold gram, Emami coin
+       (price_irt in Toman + change_irt_24h) — 1 credit per call, free plan 300/day
+  2. CoinGecko simple/price (no key) → BTC + Tether in USD with 24h change,
+       converted to Toman via the dollar rate
+  3. OilPriceAPI /v1/prices/latest?by_code=BRENT_CRUDE_USD (optional key)
+       → Brent in USD; uses `changes["24h"].percent` when provided, otherwise the
+         previous day's snapshot in `market_oil_last`; stale/synthetic values produce an admin warning
+  4. buildMarketText → fixed Persian template (Persian digits, 📈/📉/➖ + ٪)
+       → buildPostText(includeSource=false) → no منبع line, raw @channel signature
+  5. sendMessage to the destination channel
+```
+
+The market report uses **no LLM and no Workers AI neurons** — a deterministic template is faster, free and consistent. Scheduled routing is by `event.cron`: the market cron runs the market report, any other cron runs the news scan. `/market` (admin) runs the same report on demand.
+
 ### GitHub Actions
 
 Same `scan`/`processItem` logic in `actions/bot.js`, with JSON state in `state/state.json` auto-committed to `main` after each run (requires Actions workflow permissions **Read and write**).
@@ -58,7 +76,8 @@ tgcloud/lib/                  Pure shared modules — no runtime SDK imports, un
   settings.js / admin.js / publisher.js   SDK-bound helpers (Serverless edition only)
 
 cloudflare/src/               Cloudflare Worker runtime (primary)
-  worker.js                   fetch (webhook + /register) and scheduled (scan) entry points
+  worker.js                   fetch (webhook + /register) and scheduled (scan | market) entry points
+  market.js                   market data fetchers + deterministic Persian market report (+ MARKET_CRON)
   store.js                    D1-backed settings/items store
   telegram.js                 Bot API client (defaults parse_mode=HTML for sends)
   processor.js                scan + processItem + og:image resolution
@@ -76,7 +95,7 @@ tgcloud/handlers, tasks, schema.js, endpoints   Telegram Serverless edition
 ## Data model
 
 **Cloudflare (D1)** — `cloudflare/schema.sql`:
-- `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `auto_publish`, `last_scan`.
+- `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `auto_publish`, `last_scan`, `market_oil_last` (Brent snapshot for daily change).
 - `items(id INTEGER PK, guid TEXT UNIQUE, data TEXT)` — `data` is the full item JSON (source, title, url, content, post, status, retries, imageUrl, photoFileId, importance, …). Status flow: `new → draft|published|rejected|failed`.
 
 **GitHub Actions** — the same shape serialized into `state/state.json`.
@@ -104,8 +123,10 @@ Cron scans only cover RSS sources; Telegram posts arrive via forwarding or (plan
 - **Images**: feed extraction (`<img>`, `media:thumbnail/content`, image enclosures) plus best-effort `og:image`/`twitter:image` lookup on the article page; posts are sent via `sendPhoto` when bytes are available, else text.
 - **Admin-only**: non-admin messages and forwards are refused; one-time `/setup` bootstrap before the first admin exists. Callbacks are admin-checked too.
 - **Secrets never in code or chat**: bot token and LLM keys live only in platform secrets (Cloudflare / GitHub Actions / BotFather CLI token).
-- **LLM resilience**: providers are tried in order (fallback); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL` override defaults.
+- **LLM resilience**: providers are tried in order (fallback); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL` override defaults. HTTP 429 rate limits don't burn item retries — the item stays `new` and the scan stops early; multiple keys can be supplied as comma-separated `GROQ_API_KEYS` / `GEMINI_API_KEYS` secrets for fallback.
+- **Admin error reports**: scans send the admin a plain-language summary (rate limits, feed errors, failed items with `explainError` hints), and forwarded posts get immediate rate-limit/failure feedback, so the origin of a problem is clear.
+- **Market reports without AI**: prices come from free APIs (ArzDigital, CoinGecko, OilPriceAPI) and a fixed Persian template — no LLM call, no neurons, no source line. Numbers and percentages use **Persian digits** (`toLocaleString('fa-IR')`) and direction emojis instead of `+`/`-` signs, which keeps RTL rendering correct. Market schedule lives in **one** cron trigger with comma-separated hours (`0 8,11,14,17,20 * * *` = Tehran 11:30/14:30/17:30/20:30/23:30), keeping the Free plan's cron-trigger quota (5/account) untouched.
 
 ## Testing
 
-`npm test` runs `node:test` suites in `tests/` covering the pure libs: RSS/Atom parsing, entity decoding, image extraction, `cleanUrl`, dedup guids, prompt/post formatting, `directionSafe`/`sanitizeHtml`/`normalizePost`, LLM fallback and model discovery, publish-decision logic and state roundtrip. Runtime modules (D1/Telegram bound) are syntax-checked and verified live after deploy via Worker logs.
+`npm test` runs `node:test` suites in `tests/` covering the pure libs: RSS/Atom parsing, entity decoding, image extraction, `cleanUrl`, dedup guids, prompt/post formatting, `directionSafe`/`sanitizeHtml`/`normalizePost`, LLM fallback and model discovery, publish-decision logic, state roundtrip, and the market report template/formatting (`tests/market.test.js`). Runtime modules (D1/Telegram bound) are syntax-checked and verified live after deploy via Worker logs.

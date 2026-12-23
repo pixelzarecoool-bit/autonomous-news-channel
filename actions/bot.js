@@ -3,6 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseFeed, itemGuid, hashText, cleanUrl } from '../tgcloud/lib/rss.js';
 import { classifyForward } from '../tgcloud/lib/forward.js';
+import { explainError } from '../tgcloud/lib/errors.js';
 import { buildPostText, approvalKeyboard } from '../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
@@ -74,8 +75,10 @@ async function tg(method, params = {}) {
 
 function llmProvidersFromEnv() {
   const providers = [];
-  if (process.env.GROQ_API_KEY) providers.push({ id: 'groq', provider: 'groq', apiKey: process.env.GROQ_API_KEY, model: process.env.GROQ_MODEL || null });
-  if (process.env.GEMINI_API_KEY) providers.push({ id: 'gemini', provider: 'gemini', apiKey: process.env.GEMINI_API_KEY, model: process.env.GEMINI_MODEL || null });
+  const groqKeys = [process.env.GROQ_API_KEY, ...(process.env.GROQ_API_KEYS || '').split(',')].filter((k) => k && k.trim());
+  groqKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'groq' : `groq-${i + 1}`, provider: 'groq', apiKey: key.trim(), model: process.env.GROQ_MODEL || null }));
+  const geminiKeys = [process.env.GEMINI_API_KEY, ...(process.env.GEMINI_API_KEYS || '').split(',')].filter((k) => k && k.trim());
+  geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'gemini' : `gemini-${i + 1}`, provider: 'gemini', apiKey: key.trim(), model: process.env.GEMINI_MODEL || null }));
   return providers;
 }
 
@@ -160,11 +163,11 @@ export function shouldPublishDirectly({ item, autoPublish, channelId }) {
 }
 
 async function processItem(state, item) {
-  if (item.status !== 'new') return;
+  if (item.status !== 'new') return 'skipped';
   const providers = llmProvidersFromEnv();
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
-    return;
+    return 'skipped';
   }
   try {
     const { text, importance } = await generatePost({
@@ -185,11 +188,17 @@ async function processItem(state, item) {
       await notifyAdmins(state, `📝 New draft #${item.id} (${reason})\n\n${item.post}`, approvalKeyboard(item.id));
     }
   } catch (e) {
+    if (e.rateLimited || String(e.message).includes('HTTP 429')) {
+      item.error = 'LLM rate limited; will retry on a later run';
+      console.warn('process rate limited', { itemId: item.id });
+      return 'rate_limited';
+    }
     item.retries += 1;
     item.error = String(e.message || e).slice(0, 500);
     if (item.retries >= DEFAULTS.maxRetries) item.status = 'failed';
     console.error('process failed', { itemId: item.id, error: e.message });
   }
+  return 'done';
 }
 
 async function scan(state) {
@@ -233,8 +242,21 @@ async function scan(state) {
     .sort((a, b) => a.id - b.id)
     .slice(0, DEFAULTS.pendingPerScan);
   for (const item of pending) {
-    await processItem(state, item);
+    const result = await processItem(state, item);
+    if (result === 'rate_limited') {
+      stats.rateLimited = true;
+      break;
+    }
     if (item.status !== 'new') stats.processed += 1;
+  }
+  const notices = [];
+  if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
+  for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
+  for (const item of pending) {
+    if (item.status === 'failed') notices.push(`❌ Item #${item.id}: ${item.error} — ${explainError(item.error)}`);
+  }
+  if (notices.length > 0) {
+    await notifyAdmins(state, `📊 Scan report — ${stats.inserted} new, ${stats.processed} processed\n\n${notices.join('\n')}`);
   }
   state.lastScan = stats;
   return stats;
@@ -332,7 +354,13 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       retries: 0,
       createdAt: new Date().toISOString(),
     };
-    await processItem(state, state.items[guid]);
+    const result = await processItem(state, state.items[guid]);
+    if (result === 'rate_limited') {
+      return reply(message.chat.id, '⏳ AI provider rate limit reached. This post will be processed automatically on a later run.');
+    }
+    if (state.items[guid].status === 'failed') {
+      return reply(message.chat.id, `⚠️ Could not process this post: ${state.items[guid].error}\n${explainError(state.items[guid].error)}`);
+    }
     return reply(message.chat.id, '📥 Received and processed. Result will appear in /queue or the channel.');
   }
 

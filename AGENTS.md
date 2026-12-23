@@ -17,7 +17,7 @@ Full documentation (keep it updated with every change):
 |---|---|
 | `tgcloud/lib/` | **Pure shared modules** — `config.js`, `rss.js`, `format.js`, `llm.js`, `text.js`. No runtime SDK imports; unit tested. |
 | `tgcloud/` | Telegram Serverless edition (schema, handlers, tasks) — optional runtime |
-| `cloudflare/src/` | Cloudflare Worker runtime (primary): `worker.js`, `store.js` (D1), `telegram.js`, `processor.js`, `handlers.js`, `publisher.js`, `channel.js` |
+| `cloudflare/src/` | Cloudflare Worker runtime (primary): `worker.js`, `store.js` (D1), `telegram.js`, `processor.js`, `handlers.js`, `publisher.js`, `channel.js`, `market.js` |
 | `cloudflare/worker.bundle.js` | Single-file esbuild bundle deployed to the dashboard — **rebuild after any src/lib change** |
 | `actions/bot.js` | GitHub Actions runtime (scan/poll/publish), git-backed state |
 | `tests/` | `node:test` unit tests for the pure libs |
@@ -28,6 +28,7 @@ Full documentation (keep it updated with every change):
 - **Pure libs stay pure**: nothing in `tgcloud/lib/{config,rss,format,llm,text}.js` may import `sdk` or runtime-specific modules — tests and all runtimes depend on that.
 - **Telegram formatting**: sends use `parse_mode: HTML`; only `<b>` tags are allowed (`sanitizeHtml` escapes everything else). `directionSafe` isolates Latin/digit runs while skipping tags/entities; `normalizePost` merges emoji-only first lines.
 - **No source links in posts**: sources appear only as `منبع: <label>` text plus the `@channel` signature; URLs are internal only (dedup, image lookup).
+- **Market reports are deterministic, not AI**: `cloudflare/src/market.js` builds a fixed Persian template (no LLM, no Workers AI neurons). Data: ArzDigital (`ARZDIGITAL_API_KEY`) for dollar/gold/Emami with `change_irt_24h`, CoinGecko (no key) for BTC/Tether converted to Toman via the dollar rate, OilPriceAPI (`OILPRICEAPI_KEY`, optional) for Brent using `changes["24h"].percent` when available. Market posts have **no `منبع:` line**, use Persian digits/percent (bidi-safe) and keep the raw `@channel` signature. Market cron: `0 8,11,14,17,20 * * *` (Tehran 11:30/14:30/17:30/20:30/23:30); routed in `worker.scheduled` by `event.cron`.
 - **Secrets**: never commit or paste tokens/keys — platform secrets only.
 - **Every PR must update docs** (README, `docs/`, `AGENTS.md`) — see `.github/PULL_REQUEST_TEMPLATE.md`.
 - **Verify before pushing**: `npm test`, rebuild the bundle with esbuild, `node --check` runtime files.
