@@ -655,6 +655,22 @@ function buildMarketText(entries, timeLabel) {
   }
   return lines.join("\n");
 }
+function parseOilResponse(payload) {
+  const oil = payload?.data;
+  if (payload?.status !== "success" || !oil || !Number.isFinite(oil.price)) {
+    throw new Error("OilPriceAPI: unexpected response.");
+  }
+  if (typeof oil.code === "string" && oil.code.toUpperCase() !== "BRENT_CRUDE_USD") {
+    throw new Error("OilPriceAPI: unexpected commodity.");
+  }
+  const apiChange = oil.changes?.["24h"]?.percent;
+  const stale = oil.stale === true || oil.synthetic === true || oil.data_status === "stale" || oil.freshness?.status === "stale";
+  return {
+    price: oil.price,
+    changePct: Number.isFinite(apiChange) ? apiChange : null,
+    warning: stale ? "Brent price may be delayed (source flagged it stale/synthetic)." : null
+  };
+}
 async function fetchArzDigital(env, entries) {
   if (!env.ARZDIGITAL_API_KEY) return { dollarRate: null, warning: "ARZDIGITAL_API_KEY secret is not set \u2014 dollar/gold/coin skipped." };
   const res = await fetch(`https://api.arzdigital.com/v1/prices?slugs=${ARZ_SLUGS.join(",")}`, {
@@ -701,14 +717,13 @@ async function fetchOil(store, env, entries, stamp) {
   });
   if (!res.ok) throw new Error(`OilPriceAPI HTTP ${res.status}`);
   const payload = await res.json();
-  const oil = payload?.data;
-  if (payload?.status !== "success" || !oil || !Number.isFinite(oil.price)) throw new Error("OilPriceAPI: unexpected response.");
+  const parsed = parseOilResponse(payload);
   const prev = await store.getSetting("market_oil_last", null);
-  const changePct = prev && Number.isFinite(prev.price) && prev.date !== stamp.date ? (oil.price - prev.price) / prev.price * 100 : null;
-  entries.push({ emoji: "\u{1F6E2}", label: "\u0646\u0641\u062A \u0628\u0631\u0646\u062A", price: oil.price, unit: "\u062F\u0644\u0627\u0631", changePct });
-  await store.setSetting("market_oil_last", { date: stamp.date, price: oil.price });
-  if (oil.stale === true || oil.synthetic === true) return "Brent price may be delayed (source flagged it stale/synthetic).";
-  return null;
+  const fallbackChangePct = prev && Number.isFinite(prev.price) && prev.date !== stamp.date ? (parsed.price - prev.price) / prev.price * 100 : null;
+  const changePct = parsed.changePct ?? fallbackChangePct;
+  entries.push({ emoji: "\u{1F6E2}", label: "\u0646\u0641\u062A \u0628\u0631\u0646\u062A", price: parsed.price, unit: "\u062F\u0644\u0627\u0631", changePct });
+  await store.setSetting("market_oil_last", { date: stamp.date, price: parsed.price });
+  return parsed.warning;
 }
 async function runMarketReport(store, tg, env) {
   const channelId = await store.getSetting("channel_id", null);

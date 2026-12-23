@@ -51,8 +51,8 @@ worker.scheduled (event.cron === MARKET_CRON) → market.runMarketReport
   2. CoinGecko simple/price (no key) → BTC + Tether in USD with 24h change,
        converted to Toman via the dollar rate
   3. OilPriceAPI /v1/prices/latest?by_code=BRENT_CRUDE_USD (optional key)
-       → Brent in USD; daily change vs the previous day's snapshot stored in
-         settings `market_oil_last`; stale/synthetic values produce an admin warning
+       → Brent in USD; uses `changes["24h"].percent` when provided, otherwise the
+         previous day's snapshot in `market_oil_last`; stale/synthetic values produce an admin warning
   4. buildMarketText → fixed Persian template (Persian digits, 📈/📉/➖ + ٪)
        → buildPostText(includeSource=false) → no منبع line, raw @channel signature
   5. sendMessage to the destination channel

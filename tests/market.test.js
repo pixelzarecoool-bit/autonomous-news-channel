@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMarketText, changeText, formatNumber, tehranStamp, MARKET_CRON } from '../cloudflare/src/market.js';
+import { buildMarketText, changeText, formatNumber, parseOilResponse, tehranStamp, MARKET_CRON } from '../cloudflare/src/market.js';
 import { buildPostText } from '../tgcloud/lib/format.js';
 
 test('market cron covers five Tehran times in one trigger', () => {
@@ -37,6 +37,26 @@ test('buildMarketText renders a Persian template with no source line', () => {
   assert.equal(lines[2], '🛢 نفت برنت: ۹۰٫۶ دلار');
   assert.ok(!text.includes('منبع'));
   assert.ok(!text.includes('@'));
+});
+
+test('OilPriceAPI response uses its 24h change and current freshness', () => {
+  const parsed = parseOilResponse({
+    status: 'success',
+    data: {
+      price: 90.52,
+      code: 'BRENT_CRUDE_USD',
+      data_status: 'current',
+      freshness: { status: 'current' },
+      changes: { '24h': { percent: -3.13 } },
+      synthetic: false,
+      stale: false,
+    },
+  });
+  assert.deepEqual(parsed, { price: 90.52, changePct: -3.13, warning: null });
+  const text = buildMarketText([
+    { emoji: '🛢', label: 'نفت برنت', price: parsed.price, unit: 'دلار', changePct: parsed.changePct },
+  ], '11:30');
+  assert.ok(text.includes('🛢 نفت برنت: ۹۰٫۵۲ دلار 📉 ۳٫۱٪'));
 });
 
 test('market post keeps clickable signature and no source label', () => {
