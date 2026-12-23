@@ -2,14 +2,17 @@ import { parseFeed, itemGuid, cleanUrl } from '../../tgcloud/lib/rss.js';
 import { generatePost } from '../../tgcloud/lib/llm.js';
 import { approvalKeyboard } from '../../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../../tgcloud/lib/text.js';
+import { explainError } from '../../tgcloud/lib/errors.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
 import { publishItem } from './publisher.js';
 import { resolveChannelUsername } from './channel.js';
 
 function llmProvidersFromEnv(env) {
   const providers = [];
-  if (env.GROQ_API_KEY) providers.push({ id: 'groq', provider: 'groq', apiKey: env.GROQ_API_KEY, model: env.GROQ_MODEL || null });
-  if (env.GEMINI_API_KEY) providers.push({ id: 'gemini', provider: 'gemini', apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL || null });
+  const groqKeys = [env.GROQ_API_KEY, ...(env.GROQ_API_KEYS || '').split(',')].filter((k) => k && k.trim());
+  groqKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'groq' : `groq-${i + 1}`, provider: 'groq', apiKey: key.trim(), model: env.GROQ_MODEL || null }));
+  const geminiKeys = [env.GEMINI_API_KEY, ...(env.GEMINI_API_KEYS || '').split(',')].filter((k) => k && k.trim());
+  geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'gemini' : `gemini-${i + 1}`, provider: 'gemini', apiKey: key.trim(), model: env.GEMINI_MODEL || null }));
   return providers;
 }
 
@@ -52,11 +55,11 @@ export function shouldPublishDirectly({ item, autoPublish, channelId }) {
 }
 
 export async function processItem(store, tg, env, item) {
-  if (item.status !== 'new') return;
+  if (item.status !== 'new') return 'skipped';
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
-    return;
+    return 'skipped';
   }
   try {
     const { text, importance } = await generatePost({
@@ -82,12 +85,19 @@ export async function processItem(store, tg, env, item) {
       await notifyAdmins(store, tg, `📝 New draft #${item.id} (${reason})\n\n${item.post}`, approvalKeyboard(item.id));
     }
   } catch (e) {
+    if (e.rateLimited || String(e.message).includes('HTTP 429')) {
+      item.error = 'LLM rate limited; will retry on a later run';
+      console.warn('process rate limited', { itemId: item.id });
+      await store.updateItem(item);
+      return 'rate_limited';
+    }
     item.retries = (item.retries || 0) + 1;
     item.error = String(e.message || e).slice(0, 500);
     if (item.retries >= DEFAULTS.maxRetries) item.status = 'failed';
     console.error('process failed', { itemId: item.id, error: e.message });
   }
   await store.updateItem(item);
+  return 'done';
 }
 
 export async function scan(store, tg, env) {
@@ -129,9 +139,23 @@ export async function scan(store, tg, env) {
     .sort((a, b) => a.id - b.id)
     .slice(0, DEFAULTS.pendingPerScan);
   for (const item of pending) {
-    await processItem(store, tg, env, item);
+    const result = await processItem(store, tg, env, item);
+    if (result === 'rate_limited') {
+      stats.rateLimited = true;
+      break;
+    }
     if (item.status !== 'new') stats.processed += 1;
   }
+  const notices = [];
+  if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
+  for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
+  for (const item of pending) {
+    if (item.status === 'failed') notices.push(`❌ Item #${item.id}: ${item.error} — ${explainError(item.error)}`);
+  }
+  if (notices.length > 0) {
+    await notifyAdmins(store, tg, `📊 Scan report — ${stats.inserted} new, ${stats.processed} processed\n\n${notices.join('\n')}`);
+  }
+
   await store.setSetting('last_scan', stats);
   return stats;
 }

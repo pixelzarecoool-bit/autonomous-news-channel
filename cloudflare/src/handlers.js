@@ -1,5 +1,6 @@
 import { hashText } from '../../tgcloud/lib/rss.js';
 import { classifyForward } from '../../tgcloud/lib/forward.js';
+import { explainError } from '../../tgcloud/lib/errors.js';
 import { approvalKeyboard } from '../../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
@@ -109,7 +110,13 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       retries: 0,
       createdAt: new Date().toISOString(),
     });
-    await processItem(store, tg, env, item);
+    const result = await processItem(store, tg, env, item);
+    if (result === 'rate_limited') {
+      return reply(tg, message.chat.id, '⏳ AI provider rate limit reached. This post will be processed automatically on a later run.');
+    }
+    if (item.status === 'failed') {
+      return reply(tg, message.chat.id, `⚠️ Could not process this post: ${item.error}\n${explainError(item.error)}`);
+    }
     return reply(tg, message.chat.id, '📥 Received and processed. Result will appear in /queue or the channel.');
   }
 

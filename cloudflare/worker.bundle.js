@@ -227,6 +227,16 @@ function classifyForward({ origin, channelId }) {
   return "news";
 }
 
+// tgcloud/lib/errors.js
+function explainError(message) {
+  const m = String(message || "");
+  if (m.includes("429")) return "Rate limit or quota reached \u2014 add more API keys (GROQ_API_KEYS) or wait and retry.";
+  if (m.includes("401") || m.includes("403")) return "API key may be invalid or revoked \u2014 check your platform secrets.";
+  if (m.includes("404")) return "Model or endpoint not found \u2014 auto-discovery will retry; check GROQ_MODEL if you set one.";
+  if (m.includes("HTTP")) return "The source or API returned an HTTP error \u2014 check the URL or service status.";
+  return "Unexpected error \u2014 check the Worker logs for details.";
+}
+
 // tgcloud/lib/text.js
 var LRI = "\u2066";
 var PDI = "\u2069";
@@ -258,8 +268,8 @@ var SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for "Ira
 Format rules:
 - Write in natural, fluent, friendly Persian.
 - Start with 1 to 3 relevant emojis or flags that match the news (for example \u{1F6A8} for breaking news, \u{1F1FA}\u{1F1F8}\u{1F4A5}\u{1F1EE}\u{1F1F7} for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space \u2014 never on a separate line. Never use more than 3 emojis.
-- First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags).
-- Then vary length deliberately per item, like top Telegram channels: for some items output ONLY the emoji + bold headline; for others the headline plus 1 short paragraph (1-2 sentences); for major news the headline plus up to 2 short paragraphs and one short analytical sentence about why it matters. Keep every post concise and friendly.
+- First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags). Rewrite the headline in a friendly, attention-triggering Telegram style \u2014 do NOT copy the original feed title.
+- Length: about 75% of posts must be ONLY the emoji + bold headline. The other ~25% must be the headline plus ONE really brief paragraph (1-2 short sentences) that continues the hook in the same informal, attention-triggering tone. Decide per item from the content. Never add analysis, opinions or extra sections.
 - Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
 
 Importance rules:
@@ -420,7 +430,9 @@ async function callProvider({ fetchFn, provider, item }) {
       const discovered = await discoverModel({ fetchFn, provider, def, url });
       return callProvider({ fetchFn, provider: { ...provider, model: discovered }, item });
     }
-    throw new Error(`${def.name} HTTP ${res.status}`);
+    const error = new Error(`${def.name} HTTP ${res.status}`);
+    error.status = res.status;
+    throw error;
   }
   const data = await res.json();
   const parsed = parseAssistantContent(data?.choices?.[0]?.message?.content, def.name);
@@ -431,15 +443,19 @@ async function generatePost({ fetchFn, providers, item }) {
     throw new Error("No LLM providers configured");
   }
   const errors = [];
+  let rateLimited = false;
   for (const provider of providers) {
     try {
       return await callProvider({ fetchFn, provider, item });
     } catch (e) {
+      if (e.status === 429) rateLimited = true;
       errors.push(`${provider.id || provider.provider}: ${e.message}`);
       console.warn("LLM provider failed", { provider: provider.id || provider.provider, error: e.message });
     }
   }
-  throw new Error(`All LLM providers failed -> ${errors.join(" | ")}`);
+  const error = new Error(`All LLM providers failed -> ${errors.join(" | ")}`);
+  error.rateLimited = rateLimited;
+  throw error;
 }
 
 // cloudflare/src/channel.js
@@ -467,8 +483,10 @@ async function resolveChannelUsername(store, tg, channelId) {
 // cloudflare/src/processor.js
 function llmProvidersFromEnv(env) {
   const providers = [];
-  if (env.GROQ_API_KEY) providers.push({ id: "groq", provider: "groq", apiKey: env.GROQ_API_KEY, model: env.GROQ_MODEL || null });
-  if (env.GEMINI_API_KEY) providers.push({ id: "gemini", provider: "gemini", apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL || null });
+  const groqKeys = [env.GROQ_API_KEY, ...(env.GROQ_API_KEYS || "").split(",")].filter((k) => k && k.trim());
+  groqKeys.forEach((key, i) => providers.push({ id: i === 0 ? "groq" : `groq-${i + 1}`, provider: "groq", apiKey: key.trim(), model: env.GROQ_MODEL || null }));
+  const geminiKeys = [env.GEMINI_API_KEY, ...(env.GEMINI_API_KEYS || "").split(",")].filter((k) => k && k.trim());
+  geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? "gemini" : `gemini-${i + 1}`, provider: "gemini", apiKey: key.trim(), model: env.GEMINI_MODEL || null }));
   return providers;
 }
 async function notifyAdmins(store, tg, text, replyMarkup) {
@@ -507,11 +525,11 @@ function shouldPublishDirectly({ item, autoPublish, channelId }) {
   return Boolean(autoPublish && channelId && item.sourceId !== "forward" && item.importance === "high");
 }
 async function processItem(store, tg, env, item) {
-  if (item.status !== "new") return;
+  if (item.status !== "new") return "skipped";
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log("no LLM keys configured, leaving item new", { itemId: item.id });
-    return;
+    return "skipped";
   }
   try {
     const { text, importance } = await generatePost({
@@ -539,12 +557,19 @@ async function processItem(store, tg, env, item) {
 ${item.post}`, approvalKeyboard(item.id));
     }
   } catch (e) {
+    if (e.rateLimited || String(e.message).includes("HTTP 429")) {
+      item.error = "LLM rate limited; will retry on a later run";
+      console.warn("process rate limited", { itemId: item.id });
+      await store.updateItem(item);
+      return "rate_limited";
+    }
     item.retries = (item.retries || 0) + 1;
     item.error = String(e.message || e).slice(0, 500);
     if (item.retries >= DEFAULTS.maxRetries) item.status = "failed";
     console.error("process failed", { itemId: item.id, error: e.message });
   }
   await store.updateItem(item);
+  return "done";
 }
 async function scan(store, tg, env) {
   const stats = { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, errors: [] };
@@ -582,8 +607,23 @@ async function scan(store, tg, env) {
   }
   const pending = (await store.listItems()).filter((i) => i.status === "new").sort((a, b) => a.id - b.id).slice(0, DEFAULTS.pendingPerScan);
   for (const item of pending) {
-    await processItem(store, tg, env, item);
+    const result = await processItem(store, tg, env, item);
+    if (result === "rate_limited") {
+      stats.rateLimited = true;
+      break;
+    }
     if (item.status !== "new") stats.processed += 1;
+  }
+  const notices = [];
+  if (stats.rateLimited) notices.push(`\u26A0\uFE0F ${explainError("HTTP 429")}`);
+  for (const error of stats.errors) notices.push(`\u274C Feed: ${error}`);
+  for (const item of pending) {
+    if (item.status === "failed") notices.push(`\u274C Item #${item.id}: ${item.error} \u2014 ${explainError(item.error)}`);
+  }
+  if (notices.length > 0) {
+    await notifyAdmins(store, tg, `\u{1F4CA} Scan report \u2014 ${stats.inserted} new, ${stats.processed} processed
+
+${notices.join("\n")}`);
   }
   await store.setSetting("last_scan", stats);
   return stats;
@@ -688,7 +728,14 @@ Last scan: ${last ? `${last.time} \u2014 new: ${last.inserted}, errors: ${last.e
       retries: 0,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     });
-    await processItem(store, tg, env, item);
+    const result = await processItem(store, tg, env, item);
+    if (result === "rate_limited") {
+      return reply(tg, message.chat.id, "\u23F3 AI provider rate limit reached. This post will be processed automatically on a later run.");
+    }
+    if (item.status === "failed") {
+      return reply(tg, message.chat.id, `\u26A0\uFE0F Could not process this post: ${item.error}
+${explainError(item.error)}`);
+    }
     return reply(tg, message.chat.id, "\u{1F4E5} Received and processed. Result will appear in /queue or the channel.");
   }
   const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/queue"];

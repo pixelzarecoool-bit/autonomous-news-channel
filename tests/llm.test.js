@@ -88,6 +88,14 @@ test('throws when every provider fails', async () => {
   );
 });
 
+test('marks rate limiting when a provider returns 429', async () => {
+  const fetchFn = async () => ({ ok: false, status: 429, json: async () => ({}) });
+  await assert.rejects(
+    generatePost({ fetchFn, providers: [{ id: 'k1', provider: 'groq', apiKey: 'x' }], item }),
+    (e) => e.rateLimited === true,
+  );
+});
+
 test('throws when no providers are configured', async () => {
   await assert.rejects(generatePost({ fetchFn: okFetch('x').fetchFn, providers: [], item }), /No LLM providers/);
 });

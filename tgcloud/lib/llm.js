@@ -54,7 +54,9 @@ async function callProvider({ fetchFn, provider, item }) {
       const discovered = await discoverModel({ fetchFn, provider, def, url });
       return callProvider({ fetchFn, provider: { ...provider, model: discovered }, item });
     }
-    throw new Error(`${def.name} HTTP ${res.status}`);
+    const error = new Error(`${def.name} HTTP ${res.status}`);
+    error.status = res.status;
+    throw error;
   }
   const data = await res.json();
   const parsed = parseAssistantContent(data?.choices?.[0]?.message?.content, def.name);
@@ -66,13 +68,17 @@ export async function generatePost({ fetchFn, providers, item }) {
     throw new Error('No LLM providers configured');
   }
   const errors = [];
+  let rateLimited = false;
   for (const provider of providers) {
     try {
       return await callProvider({ fetchFn, provider, item });
     } catch (e) {
+      if (e.status === 429) rateLimited = true;
       errors.push(`${provider.id || provider.provider}: ${e.message}`);
       console.warn('LLM provider failed', { provider: provider.id || provider.provider, error: e.message });
     }
   }
-  throw new Error(`All LLM providers failed -> ${errors.join(' | ')}`);
+  const error = new Error(`All LLM providers failed -> ${errors.join(' | ')}`);
+  error.rateLimited = rateLimited;
+  throw error;
 }

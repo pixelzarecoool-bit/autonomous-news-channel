@@ -104,7 +104,8 @@ Cron scans only cover RSS sources; Telegram posts arrive via forwarding or (plan
 - **Images**: feed extraction (`<img>`, `media:thumbnail/content`, image enclosures) plus best-effort `og:image`/`twitter:image` lookup on the article page; posts are sent via `sendPhoto` when bytes are available, else text.
 - **Admin-only**: non-admin messages and forwards are refused; one-time `/setup` bootstrap before the first admin exists. Callbacks are admin-checked too.
 - **Secrets never in code or chat**: bot token and LLM keys live only in platform secrets (Cloudflare / GitHub Actions / BotFather CLI token).
-- **LLM resilience**: providers are tried in order (fallback); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL` override defaults.
+- **LLM resilience**: providers are tried in order (fallback); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL` override defaults. HTTP 429 rate limits don't burn item retries — the item stays `new` and the scan stops early; multiple keys can be supplied as comma-separated `GROQ_API_KEYS` / `GEMINI_API_KEYS` secrets for fallback.
+- **Admin error reports**: scans send the admin a plain-language summary (rate limits, feed errors, failed items with `explainError` hints), and forwarded posts get immediate rate-limit/failure feedback, so the origin of a problem is clear.
 
 ## Testing
 

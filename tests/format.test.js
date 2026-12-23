@@ -75,6 +75,7 @@ test('all documented providers have defaults', () => {
 test('system prompt enforces the importance output format', () => {
   assert.ok(SYSTEM_PROMPT.includes('IMPORTANCE: high|low'));
   assert.ok(SYSTEM_PROMPT.includes('POST:'));
+  assert.ok(SYSTEM_PROMPT.includes('75%'));
 });
 
 test('default sources are well-formed rss feeds', () => {

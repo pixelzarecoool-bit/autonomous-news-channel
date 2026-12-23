@@ -33,7 +33,7 @@ Always rebuild `cloudflare/worker.bundle.js` after changing `cloudflare/src/` or
 
 1. **D1** → create database → run `cloudflare/schema.sql` in its Console.
 2. **Workers → Create → Handler Editor** → paste `cloudflare/worker.bundle.js` → Deploy.
-3. **Settings → Variables** → D1 binding named `DB` (or `DB_BINDING` — both accepted) → select the database; add secrets `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`, `GROQ_MODEL`, `GEMINI_MODEL`), and `WEBHOOK_SETUP_KEY` (any random one-time password).
+3. **Settings → Variables** → D1 binding named `DB` (or `DB_BINDING` — both accepted) → select the database; add secrets `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`, `GROQ_MODEL`, `GEMINI_MODEL`), and `WEBHOOK_SETUP_KEY` (any random one-time password). To use **multiple LLM keys for fallback**, store a comma-separated list in `GROQ_API_KEYS` (and `GEMINI_API_KEYS`). HTTP 429 rate limits are handled without burning item retries — the scan stops early and items retry on a later run.
 4. **Triggers → Add Cron** → `*/30 * * * *`.
 5. Open `https://<worker-url>/register?key=<WEBHOOK_SETUP_KEY>` once — sets the Telegram webhook **and** the slash command menu. Revisit after each deploy to refresh the menu.
 6. In Telegram: `/setup` → forward a channel post (auto-sets channel + `@username` signature) → `/autopublish on` → `/scan`.
