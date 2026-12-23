@@ -558,13 +558,14 @@ async function processItem(store, tg, env, item) {
     return "skipped";
   }
   try {
-    const { text, importance } = await generatePost({
+    const { text, importance, provider, model } = await generatePost({
       fetchFn: (url, opts) => fetch(url, opts),
       providers,
       item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName, sourceProfile: item.sourceProfile }
     });
     item.post = normalizePost(text);
     item.importance = importance;
+    item.ai = { provider, model, generatedAt: (/* @__PURE__ */ new Date()).toISOString() };
     item.error = null;
     await resolveImage(item);
     const channelId = await store.getSetting("channel_id", null);
@@ -800,6 +801,62 @@ async function runMarketReport(store, tg, env) {
   return { published: true, channelId, assets: entries.map((e) => e.label), warnings };
 }
 
+// tgcloud/lib/aiLog.js
+var STATUS_EMOJI = {
+  published: "\u2705",
+  draft: "\u{1F4DD}",
+  rejected: "\u274C",
+  failed: "\u26A0\uFE0F",
+  new: "\u{1F195}"
+};
+function generatedTime(item) {
+  const parsed = Date.parse(item.ai?.generatedAt || item.createdAt || "");
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+function cleanHeadline(item) {
+  const firstLine = String(item.post || item.title || "(untitled)").split("\n").find((line) => line.trim()) || String(item.title || "(untitled)");
+  return firstLine.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim().slice(0, 100);
+}
+function summarizeAiUsage(items) {
+  const stats = /* @__PURE__ */ new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    const provider = item.ai?.provider;
+    const model = item.ai?.model;
+    if (!provider || !model) continue;
+    const key = `${provider} / ${model}`;
+    if (!stats.has(key)) {
+      stats.set(key, { key, provider, model, total: 0, published: 0, draft: 0, rejected: 0, failed: 0, new: 0 });
+    }
+    const stat = stats.get(key);
+    stat.total += 1;
+    if (Object.prototype.hasOwnProperty.call(stat, item.status)) stat[item.status] += 1;
+  }
+  return [...stats.values()].sort((a, b) => b.total - a.total || a.key.localeCompare(b.key));
+}
+function buildAiLog(items, limit = 10) {
+  const all = Array.isArray(items) ? items : [];
+  const generated = all.filter((item) => item.ai?.provider && item.ai?.model).sort((a, b) => generatedTime(b) - generatedTime(a) || (b.id || 0) - (a.id || 0));
+  if (generated.length === 0) {
+    return "\u{1F916} AI generation log\n\nNo AI metadata yet. New generated posts will appear here.";
+  }
+  const safeLimit = Math.min(Math.max(Number.isInteger(Number(limit)) ? Number(limit) : 10, 1), 10);
+  const lines = ["\u{1F916} AI generation log", "", "Provider / model totals:"];
+  for (const stat of summarizeAiUsage(all).slice(0, 5)) {
+    const outcomes = [`\u2705 ${stat.published} published`, `\u{1F4DD} ${stat.draft} draft`, `\u274C ${stat.rejected} rejected`];
+    if (stat.failed > 0) outcomes.push(`\u26A0\uFE0F ${stat.failed} failed`);
+    if (stat.new > 0) outcomes.push(`\u{1F195} ${stat.new} new`);
+    lines.push(`\u2022 ${stat.key} \u2014 ${stat.total} total | ${outcomes.join(" | ")}`);
+  }
+  lines.push("", "Recent posts:");
+  for (const item of generated.slice(0, safeLimit)) {
+    const time = String(item.ai.generatedAt || item.createdAt || "").slice(0, 16).replace("T", " ") || "unknown";
+    lines.push(`${STATUS_EMOJI[item.status] || "\u2022"} #${item.id} \u2014 ${item.ai.provider} / ${item.ai.model}
+   ${cleanHeadline(item)}
+   ${time} UTC`);
+  }
+  return lines.join("\n");
+}
+
 // cloudflare/src/handlers.js
 var HELP = `\u{1F5DE} Iran Line \u2014 admin commands:
 
@@ -814,6 +871,7 @@ var HELP = `\u{1F5DE} Iran Line \u2014 admin commands:
 /autopublish <on|off> \u2014 auto-publish important news
 /scan \u2014 scan sources now
 /market \u2014 post the market report now
+/ailog [1-10] \u2014 AI provider/model log
 /queue \u2014 review drafts
 /status \u2014 bot status
 
@@ -910,7 +968,7 @@ ${explainError(item.error)}`);
     }
     return reply(tg, message.chat.id, "\u{1F4E5} Received and processed. Result will appear in /queue or the channel.");
   }
-  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/market", "/queue"];
+  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/market", "/ailog", "/queue"];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, "\u26D4 Access denied \u2014 admin only.");
     switch (command) {
@@ -994,6 +1052,13 @@ Assets: ${result.assets.join(", ")}${warnings}`);
           return reply(tg, message.chat.id, `\u26A0\uFE0F Market report failed: ${e.message}`);
         }
       }
+      case "/ailog": {
+        const limit = args[0] === void 0 ? 10 : Number(args[0]);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+          return reply(tg, message.chat.id, "Usage: /ailog [1-10]");
+        }
+        return reply(tg, message.chat.id, buildAiLog(await store.listItems(), limit));
+      }
       case "/queue": {
         const drafts = (await store.listItems()).filter((i) => i.status === "draft").sort((a, b) => b.id - a.id).slice(0, 5);
         if (drafts.length === 0) return reply(tg, message.chat.id, "\u{1F4ED} Draft queue is empty.");
@@ -1053,6 +1118,7 @@ var COMMANDS = [
   { command: "autopublish", description: "Auto-publish important news (on|off)" },
   { command: "scan", description: "Scan sources now" },
   { command: "market", description: "Post market report now" },
+  { command: "ailog", description: "AI provider/model log" },
   { command: "queue", description: "Review drafts" },
   { command: "status", description: "Bot status" }
 ];

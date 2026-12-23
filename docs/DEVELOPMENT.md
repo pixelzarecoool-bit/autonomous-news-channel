@@ -64,9 +64,11 @@ If @BotFather shows **Serverless** for your bot: `npm install`, `npx tgcloud log
 
 ## Bot commands (admin only)
 
-`/start` `/help` `/setup` `/setchannel` `/setusername` `/source` `/addsource` `/sourcelist` `/deletesource` `/autopublish` `/scan` `/market` `/queue` `/status`
+`/start` `/help` `/setup` `/setchannel` `/setusername` `/source` `/addsource` `/sourcelist` `/deletesource` `/autopublish` `/scan` `/market` `/ailog` `/queue` `/status`
 
 `/market` posts the market report to the channel immediately (dollar, Tether, gold, Emami coin, Bitcoin, Brent oil with 24h change %, no source line). Scheduled market reports run 5× daily at Tehran 11:30 / 14:30 / 17:30 / 20:30 / 23:30 via cron `0 8,11,14,17,20 * * *`. The report is a deterministic Persian template — no LLM or Workers AI is used for it.
+
+`/ailog [1-10]` is an admin-only AI observability log. It shows recent AI-generated headlines with provider, model, timestamp, and status, plus totals by provider/model for published, draft, rejected, failed, and new items. Metadata is stored on each item as `ai.provider`, `ai.model`, and `ai.generatedAt`; it is not added to public channel posts.
 
 `/setusername` without arguments shows the current signature (`off` clears it). `/source on|off` toggles the `منبع:` label in posts for debugging or restyling.
 

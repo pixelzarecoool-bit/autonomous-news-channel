@@ -9,6 +9,7 @@ import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.
 import { generatePost } from '../tgcloud/lib/llm.js';
 import { DEFAULT_SOURCES, DEFAULTS, mergeSources } from '../tgcloud/lib/config.js';
 import { isStaleItem } from '../tgcloud/lib/items.js';
+import { buildAiLog } from '../tgcloud/lib/aiLog.js';
 
 const STATE_PATH = process.env.STATE_PATH || 'state/state.json';
 const DRY_RUN = process.env.DRY_RUN === '1';
@@ -26,6 +27,7 @@ const HELP = `🗞 Iran Line — admin commands:
 /deletesource <id> — delete source
 /autopublish <on|off> — auto-publish important news
 /scan — scan sources now
+/ailog [1-10] — AI provider/model log
 /queue — review drafts
 /status — bot status
 
@@ -174,13 +176,14 @@ async function processItem(state, item) {
     return 'skipped';
   }
   try {
-    const { text, importance } = await generatePost({
+    const { text, importance, provider, model } = await generatePost({
       fetchFn: (url, opts) => fetch(url, opts),
       providers,
       item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName },
     });
     item.post = normalizePost(text);
     item.importance = importance;
+    item.ai = { provider, model, generatedAt: new Date().toISOString() };
     item.error = null;
     if (shouldPublishDirectly({ item, autoPublish: state.autoPublish, channelId: state.channelId })) {
       item.status = 'published';
@@ -380,7 +383,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
     return reply(message.chat.id, '📥 Received and processed. Result will appear in /queue or the channel.');
   }
 
-  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/ailog', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(message.chat.id, '⛔ Access denied — admin only.');
     switch (command) {
@@ -446,6 +449,13 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       case '/scan': {
         const stats = await scan(state);
         return reply(message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
+      }
+      case '/ailog': {
+        const limit = args[0] === undefined ? 10 : Number(args[0]);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+          return reply(message.chat.id, 'Usage: /ailog [1-10]');
+        }
+        return reply(message.chat.id, buildAiLog(Object.values(state.items), limit));
       }
       case '/queue': {
         const drafts = Object.values(state.items).filter((i) => i.status === 'draft').sort((a, b) => b.id - a.id).slice(0, 5);

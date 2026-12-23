@@ -65,13 +65,14 @@ export async function processItem(store, tg, env, item) {
     return 'skipped';
   }
   try {
-    const { text, importance } = await generatePost({
+    const { text, importance, provider, model } = await generatePost({
       fetchFn: (url, opts) => fetch(url, opts),
       providers,
       item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName, sourceProfile: item.sourceProfile },
     });
     item.post = normalizePost(text);
     item.importance = importance;
+    item.ai = { provider, model, generatedAt: new Date().toISOString() };
     item.error = null;
     await resolveImage(item);
     const channelId = await store.getSetting('channel_id', null);

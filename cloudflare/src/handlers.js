@@ -7,6 +7,7 @@ import { publishItem } from './publisher.js';
 import { processItem, scan } from './processor.js';
 import { setChannel, resolveChannelUsername } from './channel.js';
 import { runMarketReport } from './market.js';
+import { buildAiLog } from '../../tgcloud/lib/aiLog.js';
 
 const HELP = `🗞 Iran Line — admin commands:
 
@@ -21,6 +22,7 @@ const HELP = `🗞 Iran Line — admin commands:
 /autopublish <on|off> — auto-publish important news
 /scan — scan sources now
 /market — post the market report now
+/ailog [1-10] — AI provider/model log
 /queue — review drafts
 /status — bot status
 
@@ -122,7 +124,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
     return reply(tg, message.chat.id, '📥 Received and processed. Result will appear in /queue or the channel.');
   }
 
-  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/market', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/market', '/ailog', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, '⛔ Access denied — admin only.');
     switch (command) {
@@ -197,6 +199,13 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
         } catch (e) {
           return reply(tg, message.chat.id, `⚠️ Market report failed: ${e.message}`);
         }
+      }
+      case '/ailog': {
+        const limit = args[0] === undefined ? 10 : Number(args[0]);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+          return reply(tg, message.chat.id, 'Usage: /ailog [1-10]');
+        }
+        return reply(tg, message.chat.id, buildAiLog(await store.listItems(), limit));
       }
       case '/queue': {
         const drafts = (await store.listItems()).filter((i) => i.status === 'draft').sort((a, b) => b.id - a.id).slice(0, 5);
