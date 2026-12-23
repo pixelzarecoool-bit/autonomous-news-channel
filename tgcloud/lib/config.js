@@ -43,6 +43,9 @@ export const DEFAULTS = {
   maxRetries: 3,
   pendingPerScan: 5,
   feedItemLimit: 10,
+  llmRequestDelayMs: 1000,
+  llmProviderRetryDelayMs: 1000,
+  staleItemMaxAgeMs: 3 * 24 * 3600 * 1000,
 };
 
 export function maskKey(key) {

@@ -11,14 +11,14 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 
 ## What it does
 
-- Scans RSS sources every 30 min (cron) and ingests forwarded posts on demand
+- Scans RSS sources every 30 min (cron) and ingests forwarded posts on demand; unapproved items older than **3 days** are automatically removed while published history and deduplication tombstones are preserved
 - AI rewrites each story in fluent Persian and rates **importance** against the Iran Line beat
 - **Auto-publishes** high-importance beat-matching news; everything else goes to **`/queue`** with approve/reject buttons
 - Post format: 1–3 inline emojis/flags, HTML `<b>` headline (renders in Telegram), mostly **headline-only** with a 75/25 headline/brief-paragraph mix (no analysis), minimal `منبع: <label>` text (**no source links or buttons**), `@IranLineNews` signature, and **photos** when images are found in the feed or via `og:image`
-- Strict **admin-only** access; slash command menu; RTL-safe Persian/English text (bot interactions in English, posts in Persian)
+- Strict **admin-only** access; slash command menu; RTL-safe Persian/English text (bot interactions in English, posts in Persian); **`/ailog`** tracks each AI-generated post’s provider, model, and publication outcome
 - Telegram-only sources via **forwarding** (text, photos and videos; permanent cooperative channel ingestion via `channel_post` is planned), or **RSS mirrors** via `/addsource`
 - Sources carry **priorities**: international/Middle East outlets higher, state Iranian outlets lower, tech never auto-publishes
-- **Market reports** (deterministic template, no AI needed): scheduled 5× daily at **11:30 / 14:30 / 17:30 / 20:30 / 23:30 Tehran time** — dollar, Tether, gold (18k gram), Emami coin, Bitcoin and Brent oil with **24h change %** and direction emojis, in Persian digits, **no source line**. Admin can post one instantly with **`/market`**
+- **Market reports** (deterministic template, no AI needed): scheduled 5× daily at **11:30 / 14:30 / 17:30 / 20:30 / 23:30 Tehran time** — dollar, Tether, gold (18k gram), Emami coin, Bitcoin and Brent oil with **24h change %**, a fully bold 💰 title and bold ticker names, 🟢/🔴 circles plus ➖ for unchanged, Persian digits, spaced layout, **no source line**. Admin can post one instantly with **`/market`**
 
 ## Documentation
 
@@ -32,7 +32,7 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 
 1. Create a free Cloudflare account → **D1** database → run `cloudflare/schema.sql`
 2. **Workers → Create → Handler Editor** → paste `cloudflare/worker.bundle.js` → Deploy
-3. **Settings → Variables** → D1 binding `DB` + secrets: `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY`, `WEBHOOK_SETUP_KEY`, plus market keys `ARZDIGITAL_API_KEY` (free) and optionally `OILPRICEAPI_KEY` (free)
+3. **Settings → Variables** → D1 binding `DB` + secrets: `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY`, `WEBHOOK_SETUP_KEY`, plus market keys `ARZDIGITAL_API_KEY` (free) and optionally `OILPRICEAPI_KEY` (free); optional LLM fallback: `OPENROUTER_API_KEY`
 4. **Triggers** → crons `*/30 * * * *` (news scan) and `0 8,11,14,17,20 * * *` (market reports, Tehran 11:30–23:30)
 5. Open `https://<worker-url>/register?key=<WEBHOOK_SETUP_KEY>` once (sets webhook + command menu)
 6. In Telegram: `/setup` → forward a channel post → `/autopublish on` → `/scan`

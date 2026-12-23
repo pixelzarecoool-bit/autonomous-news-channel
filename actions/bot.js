@@ -8,6 +8,8 @@ import { buildPostText, approvalKeyboard } from '../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
 import { DEFAULT_SOURCES, DEFAULTS, mergeSources } from '../tgcloud/lib/config.js';
+import { isStaleItem } from '../tgcloud/lib/items.js';
+import { buildAiLog } from '../tgcloud/lib/aiLog.js';
 
 const STATE_PATH = process.env.STATE_PATH || 'state/state.json';
 const DRY_RUN = process.env.DRY_RUN === '1';
@@ -25,6 +27,7 @@ const HELP = `🗞 Iran Line — admin commands:
 /deletesource <id> — delete source
 /autopublish <on|off> — auto-publish important news
 /scan — scan sources now
+/ailog [1-10] — AI provider/model log
 /queue — review drafts
 /status — bot status
 
@@ -41,6 +44,7 @@ function defaultState() {
     updateOffset: 0,
     nextItemId: 1,
     items: {},
+    expiredGuids: {},
     lastScan: null,
   };
 }
@@ -79,6 +83,8 @@ function llmProvidersFromEnv() {
   groqKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'groq' : `groq-${i + 1}`, provider: 'groq', apiKey: key.trim(), model: process.env.GROQ_MODEL || null }));
   const geminiKeys = [process.env.GEMINI_API_KEY, ...(process.env.GEMINI_API_KEYS || '').split(',')].filter((k) => k && k.trim());
   geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'gemini' : `gemini-${i + 1}`, provider: 'gemini', apiKey: key.trim(), model: process.env.GEMINI_MODEL || null }));
+  const openRouterKeys = [process.env.OPENROUTER_API_KEY, ...(process.env.OPENROUTER_API_KEYS || '').split(',')].filter((k) => k && k.trim());
+  openRouterKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'openrouter' : `openrouter-${i + 1}`, provider: 'openrouter', apiKey: key.trim(), model: process.env.OPENROUTER_MODEL || null }));
   return providers;
 }
 
@@ -170,13 +176,14 @@ async function processItem(state, item) {
     return 'skipped';
   }
   try {
-    const { text, importance } = await generatePost({
+    const { text, importance, provider, model } = await generatePost({
       fetchFn: (url, opts) => fetch(url, opts),
       providers,
       item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName },
     });
     item.post = normalizePost(text);
     item.importance = importance;
+    item.ai = { provider, model, generatedAt: new Date().toISOString() };
     item.error = null;
     if (shouldPublishDirectly({ item, autoPublish: state.autoPublish, channelId: state.channelId })) {
       item.status = 'published';
@@ -202,7 +209,16 @@ async function processItem(state, item) {
 }
 
 async function scan(state) {
-  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, errors: [] };
+  const now = Date.now();
+  if (!state.expiredGuids) state.expiredGuids = {};
+  let cleaned = 0;
+  for (const [guid, item] of Object.entries(state.items)) {
+    if (!isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs)) continue;
+    if (item.guid) state.expiredGuids[item.guid] = true;
+    delete state.items[guid];
+    cleaned += 1;
+  }
+  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, errors: [] };
   const active = state.sources.filter((s) => s.type === 'rss' && s.active !== false);
   for (const source of active) {
     try {
@@ -213,7 +229,7 @@ async function scan(state) {
       stats.fetched += feedItems.length;
       for (const item of feedItems) {
         const guid = itemGuid(item, source.id);
-        if (state.items[guid]) continue;
+        if (state.items[guid] || state.expiredGuids?.[guid]) continue;
         const id = state.nextItemId++;
         state.items[guid] = {
           id,
@@ -241,7 +257,9 @@ async function scan(state) {
     .filter((i) => i.status === 'new')
     .sort((a, b) => a.id - b.id)
     .slice(0, DEFAULTS.pendingPerScan);
-  for (const item of pending) {
+  for (let index = 0; index < pending.length; index += 1) {
+    const item = pending[index];
+    if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
     const result = await processItem(state, item);
     if (result === 'rate_limited') {
       stats.rateLimited = true;
@@ -250,6 +268,7 @@ async function scan(state) {
     if (item.status !== 'new') stats.processed += 1;
   }
   const notices = [];
+  if (stats.cleaned > 0) notices.push(`🧹 Removed ${stats.cleaned} stale item(s) older than 3 days.`);
   if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
   for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
   for (const item of pending) {
@@ -337,7 +356,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
     }
     const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? 'unknown'}:${origin.message_id ?? message.message_id}`;
     const guid = `fwd:${hashText(originKey)}`;
-    if (state.items[guid]) return reply(message.chat.id, '🔁 This post was already registered.');
+    if (state.items[guid] || state.expiredGuids?.[guid]) return reply(message.chat.id, '🔁 This post was already registered.');
     const id = state.nextItemId++;
     state.items[guid] = {
       id,
@@ -364,7 +383,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
     return reply(message.chat.id, '📥 Received and processed. Result will appear in /queue or the channel.');
   }
 
-  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/ailog', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(message.chat.id, '⛔ Access denied — admin only.');
     switch (command) {
@@ -430,6 +449,13 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       case '/scan': {
         const stats = await scan(state);
         return reply(message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
+      }
+      case '/ailog': {
+        const limit = args[0] === undefined ? 10 : Number(args[0]);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+          return reply(message.chat.id, 'Usage: /ailog [1-10]');
+        }
+        return reply(message.chat.id, buildAiLog(Object.values(state.items), limit));
       }
       case '/queue': {
         const drafts = Object.values(state.items).filter((i) => i.status === 'draft').sort((a, b) => b.id - a.id).slice(0, 5);

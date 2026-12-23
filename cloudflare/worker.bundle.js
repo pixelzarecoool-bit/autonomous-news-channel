@@ -40,7 +40,10 @@ var DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,
   pendingPerScan: 5,
-  feedItemLimit: 10
+  feedItemLimit: 10,
+  llmRequestDelayMs: 1e3,
+  llmProviderRetryDelayMs: 1e3,
+  staleItemMaxAgeMs: 3 * 24 * 3600 * 1e3
 };
 
 // cloudflare/src/store.js
@@ -75,7 +78,9 @@ function createStore(env) {
   }
   async function getItemByGuid(guid) {
     const row = await DB.prepare("SELECT id, data FROM items WHERE guid = ?").bind(guid).first();
-    return row ? rowToItem(row) : null;
+    if (row) return rowToItem(row);
+    const expired = await getSetting(`expired:${guid}`, false);
+    return expired ? { guid, status: "expired" } : null;
   }
   async function getItemById(id) {
     const row = await DB.prepare("SELECT id, data FROM items WHERE id = ?").bind(id).first();
@@ -91,7 +96,10 @@ function createStore(env) {
     const { id, ...data } = item;
     await DB.prepare("UPDATE items SET data = ? WHERE id = ?").bind(JSON.stringify(data), id).run();
   }
-  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getItemById, createItem, updateItem };
+  async function deleteItem(id) {
+    await DB.prepare("DELETE FROM items WHERE id = ?").bind(id).run();
+  }
+  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getItemById, createItem, updateItem, deleteItem };
 }
 
 // cloudflare/src/telegram.js
@@ -230,7 +238,7 @@ function classifyForward({ origin, channelId }) {
 // tgcloud/lib/errors.js
 function explainError(message) {
   const m = String(message || "");
-  if (m.includes("429")) return "Rate limit or quota reached \u2014 add more API keys (GROQ_API_KEYS) or wait and retry.";
+  if (m.includes("429")) return "Rate limit or quota reached \u2014 add another GROQ_API_KEYS or OPENROUTER_API_KEY, or wait for the provider quota to reset; items remain queued.";
   if (m.includes("401") || m.includes("403")) return "API key may be invalid or revoked \u2014 check your platform secrets.";
   if (m.includes("404")) return "Model or endpoint not found \u2014 auto-discovery will retry; check GROQ_MODEL if you set one.";
   if (m.includes("HTTP")) return "The source or API returned an HTTP error \u2014 check the URL or service status.";
@@ -292,14 +300,13 @@ function buildPrompt(item) {
 Content:
 ${item.content || "(no content provided)"}`;
 }
-function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true }) {
+function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true, signatureBlankLine = false }) {
   const body = sanitizeHtml(normalizePost(post || title || ""));
   const sourceLine = includeSource && sourceLabel ? `
 
 \u0645\u0646\u0628\u0639: ${sourceLabel}` : "";
   const text = directionSafe(`${body}${sourceLine}`);
-  const signature = channelUsername ? `
-${channelUsername}` : "";
+  const signature = channelUsername ? `${signatureBlankLine ? "\n\n" : "\n"}${channelUsername}` : "";
   return `${text}${signature}`;
 }
 function approvalKeyboard(itemId) {
@@ -396,7 +403,11 @@ async function discoverModel({ fetchFn, provider, def, url }) {
   if (discoveredModels.has(cacheKey)) return discoveredModels.get(cacheKey);
   const modelsUrl = url.replace(/\/chat\/completions\/?$/, "/models");
   const res = await fetchFn(modelsUrl, { method: "GET", headers: { Authorization: `Bearer ${provider.apiKey}` } });
-  if (!res.ok) throw new Error(`${def.name} model discovery HTTP ${res.status}`);
+  if (!res.ok) {
+    const error = new Error(`${def.name} model discovery HTTP ${res.status}`);
+    error.status = res.status;
+    throw error;
+  }
   const data = await res.json();
   const ids = (data?.data || []).map((m) => m.id).filter(Boolean);
   const preferred = ids.find((id) => /gpt-oss|llama|gemma|qwen/i.test(id)) || ids[0];
@@ -438,24 +449,37 @@ async function callProvider({ fetchFn, provider, item }) {
   const parsed = parseAssistantContent(data?.choices?.[0]?.message?.content, def.name);
   return { ...parsed, provider: provider.id || provider.provider, model };
 }
-async function generatePost({ fetchFn, providers, item }) {
+var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function generatePost({ fetchFn, providers, item, sleepFn = defaultSleep }) {
   if (!Array.isArray(providers) || providers.length === 0) {
     throw new Error("No LLM providers configured");
   }
   const errors = [];
   let rateLimited = false;
-  for (const provider of providers) {
+  for (let index = 0; index < providers.length; index += 1) {
+    const provider = providers[index];
     try {
       return await callProvider({ fetchFn, provider, item });
     } catch (e) {
       if (e.status === 429) rateLimited = true;
       errors.push(`${provider.id || provider.provider}: ${e.message}`);
       console.warn("LLM provider failed", { provider: provider.id || provider.provider, error: e.message });
+      if (e.status === 429 && index < providers.length - 1) {
+        await sleepFn(DEFAULTS.llmProviderRetryDelayMs);
+      }
     }
   }
   const error = new Error(`All LLM providers failed -> ${errors.join(" | ")}`);
   error.rateLimited = rateLimited;
   throw error;
+}
+
+// tgcloud/lib/items.js
+var STALE_ITEM_STATUSES = /* @__PURE__ */ new Set(["new", "draft", "failed", "rejected"]);
+function isStaleItem(item, now, maxAgeMs) {
+  if (!STALE_ITEM_STATUSES.has(item?.status)) return false;
+  const createdAt = Date.parse(item?.createdAt);
+  return Number.isFinite(createdAt) && createdAt <= now - maxAgeMs;
 }
 
 // cloudflare/src/channel.js
@@ -487,6 +511,8 @@ function llmProvidersFromEnv(env) {
   groqKeys.forEach((key, i) => providers.push({ id: i === 0 ? "groq" : `groq-${i + 1}`, provider: "groq", apiKey: key.trim(), model: env.GROQ_MODEL || null }));
   const geminiKeys = [env.GEMINI_API_KEY, ...(env.GEMINI_API_KEYS || "").split(",")].filter((k) => k && k.trim());
   geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? "gemini" : `gemini-${i + 1}`, provider: "gemini", apiKey: key.trim(), model: env.GEMINI_MODEL || null }));
+  const openRouterKeys = [env.OPENROUTER_API_KEY, ...(env.OPENROUTER_API_KEYS || "").split(",")].filter((k) => k && k.trim());
+  openRouterKeys.forEach((key, i) => providers.push({ id: i === 0 ? "openrouter" : `openrouter-${i + 1}`, provider: "openrouter", apiKey: key.trim(), model: env.OPENROUTER_MODEL || null }));
   return providers;
 }
 async function notifyAdmins(store, tg, text, replyMarkup) {
@@ -532,13 +558,14 @@ async function processItem(store, tg, env, item) {
     return "skipped";
   }
   try {
-    const { text, importance } = await generatePost({
+    const { text, importance, provider, model } = await generatePost({
       fetchFn: (url, opts) => fetch(url, opts),
       providers,
       item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName, sourceProfile: item.sourceProfile }
     });
     item.post = normalizePost(text);
     item.importance = importance;
+    item.ai = { provider, model, generatedAt: (/* @__PURE__ */ new Date()).toISOString() };
     item.error = null;
     await resolveImage(item);
     const channelId = await store.getSetting("channel_id", null);
@@ -571,8 +598,25 @@ ${item.post}`, approvalKeyboard(item.id));
   await store.updateItem(item);
   return "done";
 }
+async function cleanupStaleItems(store, now = Date.now()) {
+  const items = await store.listItems();
+  const stale = items.filter((item) => isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs));
+  let cleaned = 0;
+  for (const item of stale) {
+    if (item.guid) await store.setSetting(`expired:${item.guid}`, true);
+    await store.deleteItem(item.id);
+    cleaned += 1;
+  }
+  return cleaned;
+}
 async function scan(store, tg, env) {
-  const stats = { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, errors: [] };
+  let cleaned = 0;
+  try {
+    cleaned = await cleanupStaleItems(store);
+  } catch (e) {
+    console.error("stale item cleanup failed", { error: e.message });
+  }
+  const stats = { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, errors: [] };
   const sources = (await store.getSources()).filter((s) => s.type === "rss" && s.active !== false);
   for (const source of sources) {
     try {
@@ -606,7 +650,9 @@ async function scan(store, tg, env) {
     }
   }
   const pending = (await store.listItems()).filter((i) => i.status === "new").sort((a, b) => a.id - b.id).slice(0, DEFAULTS.pendingPerScan);
-  for (const item of pending) {
+  for (let index = 0; index < pending.length; index += 1) {
+    const item = pending[index];
+    if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
     const result = await processItem(store, tg, env, item);
     if (result === "rate_limited") {
       stats.rateLimited = true;
@@ -615,6 +661,7 @@ async function scan(store, tg, env) {
     if (item.status !== "new") stats.processed += 1;
   }
   const notices = [];
+  if (stats.cleaned > 0) notices.push(`\u{1F9F9} Removed ${stats.cleaned} stale item(s) older than 3 days.`);
   if (stats.rateLimited) notices.push(`\u26A0\uFE0F ${explainError("HTTP 429")}`);
   for (const error of stats.errors) notices.push(`\u274C Feed: ${error}`);
   for (const item of pending) {
@@ -631,14 +678,21 @@ ${notices.join("\n")}`);
 
 // cloudflare/src/market.js
 var MARKET_CRON = "0 8,11,14,17,20 * * *";
-var ARZ_SLUGS = ["united-states-dollar", "gold-gerami-18", "emami-gold"];
+var ARZ_ASSETS = [
+  { slug: "united-states-dollar", emoji: "\u{1F4B5}", label: "\u062F\u0644\u0627\u0631" },
+  { slug: "gold-gerami-18", emoji: "\u{1F947}", label: "\u0637\u0644\u0627 (\u06AF\u0631\u0645 \u06F1\u06F8)" },
+  { slug: "emami-gold", emoji: "\u{1FA99}", label: "\u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC" },
+  { slug: "bitcoin", emoji: "\u20BF", label: "\u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646" },
+  { slug: "tether", emoji: "\u{1F4B2}", label: "\u062A\u062A\u0631" }
+];
+var ARZ_SLUGS = ARZ_ASSETS.map((asset) => asset.slug);
 function formatNumber(value, maxFractionDigits = 0) {
   return Number(value).toLocaleString("fa-IR", { maximumFractionDigits: maxFractionDigits });
 }
 function changeText(pct) {
   if (typeof pct !== "number" || !Number.isFinite(pct)) return "";
   const rounded = Math.round(pct * 10) / 10;
-  const emoji = rounded > 0 ? "\u{1F4C8}" : rounded < 0 ? "\u{1F4C9}" : "\u2796";
+  const emoji = rounded > 0 ? "\u{1F7E2}" : rounded < 0 ? "\u{1F534}" : "\u2796";
   const num = formatNumber(Math.abs(rounded), 1);
   return `${emoji} ${num}\u066A`;
 }
@@ -647,11 +701,11 @@ function tehranStamp(now = /* @__PURE__ */ new Date()) {
   return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
 }
 function buildMarketText(entries, timeLabel) {
-  const lines = [`\u{1F4B0} \u06AF\u0632\u0627\u0631\u0634 \u0628\u0627\u0632\u0627\u0631 \u2014 ${timeLabel}`];
+  const lines = [`<b>\u{1F4B0} \u06AF\u0632\u0627\u0631\u0634 \u0628\u0627\u0632\u0627\u0631 | ${timeLabel}</b>`, ""];
   for (const entry of entries) {
     const digits = entry.unit === "\u062F\u0644\u0627\u0631" ? 2 : 0;
     const change = changeText(entry.changePct);
-    lines.push(`${entry.emoji} ${entry.label}: ${formatNumber(entry.price, digits)} ${entry.unit}${change ? ` ${change}` : ""}`);
+    lines.push(`${entry.emoji} <b>${entry.label}</b>: ${formatNumber(entry.price, digits)} ${entry.unit}${change ? ` ${change}` : ""}`);
   }
   return lines.join("\n");
 }
@@ -671,44 +725,34 @@ function parseOilResponse(payload) {
     warning: stale ? "Brent price may be delayed (source flagged it stale/synthetic)." : null
   };
 }
+function parseArzDigitalResponse(payload) {
+  if (payload?.status !== "success" || !payload?.data) {
+    throw new Error("ArzDigital: unexpected response.");
+  }
+  const entries = [];
+  for (const asset of ARZ_ASSETS) {
+    const item = payload.data[asset.slug];
+    if (item && Number.isFinite(item.price_irt)) {
+      entries.push({
+        emoji: asset.emoji,
+        label: asset.label,
+        price: item.price_irt,
+        unit: "\u062A\u0648\u0645\u0627\u0646",
+        changePct: item.change_irt_24h ?? item.change_24h
+      });
+    }
+  }
+  return entries;
+}
 async function fetchArzDigital(env, entries) {
-  if (!env.ARZDIGITAL_API_KEY) return { dollarRate: null, warning: "ARZDIGITAL_API_KEY secret is not set \u2014 dollar/gold/coin skipped." };
+  if (!env.ARZDIGITAL_API_KEY) return "ARZDIGITAL_API_KEY secret is not set \u2014 dollar/gold/coin/crypto skipped.";
   const res = await fetch(`https://api.arzdigital.com/v1/prices?slugs=${ARZ_SLUGS.join(",")}`, {
     headers: { "X-API-Key": env.ARZDIGITAL_API_KEY }
   });
   if (!res.ok) throw new Error(`ArzDigital HTTP ${res.status}`);
   const payload = await res.json();
-  const data = payload?.data || {};
-  let dollarRate = null;
-  const dollar = data["united-states-dollar"];
-  if (dollar && Number.isFinite(dollar.price_irt)) {
-    dollarRate = dollar.price_irt;
-    entries.push({ emoji: "\u{1F4B5}", label: "\u062F\u0644\u0627\u0631", price: dollar.price_irt, unit: "\u062A\u0648\u0645\u0627\u0646", changePct: dollar.change_irt_24h });
-  }
-  const gold = data["gold-gerami-18"];
-  if (gold && Number.isFinite(gold.price_irt)) {
-    entries.push({ emoji: "\u{1F49B}", label: "\u0637\u0644\u0627 (\u06AF\u0631\u0645 \u06F1\u06F8)", price: gold.price_irt, unit: "\u062A\u0648\u0645\u0627\u0646", changePct: gold.change_irt_24h });
-  }
-  const emami = data["emami-gold"];
-  if (emami && Number.isFinite(emami.price_irt)) {
-    entries.push({ emoji: "\u{1FA99}", label: "\u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC", price: emami.price_irt, unit: "\u062A\u0648\u0645\u0627\u0646", changePct: emami.change_irt_24h });
-  }
-  return { dollarRate, warning: null };
-}
-async function fetchCrypto(entries, dollarRate) {
-  const res = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,tether&vs_currencies=usd&include_24h_change=true");
-  if (!res.ok) throw new Error(`CoinGecko HTTP ${res.status}`);
-  const data = await res.json();
-  const assets = [
-    { key: "bitcoin", emoji: "\u20BF", label: "\u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646" },
-    { key: "tether", emoji: "\u{1F4B2}", label: "\u062A\u062A\u0631" }
-  ];
-  for (const asset of assets) {
-    const usd = data?.[asset.key]?.usd;
-    if (!Number.isFinite(usd)) continue;
-    const changePct = data?.[asset.key]?.usd_24h_change;
-    entries.push(dollarRate ? { emoji: asset.emoji, label: asset.label, price: usd * dollarRate, unit: "\u062A\u0648\u0645\u0627\u0646", changePct } : { emoji: asset.emoji, label: asset.label, price: usd, unit: "\u062F\u0644\u0627\u0631", changePct });
-  }
+  entries.push(...parseArzDigitalResponse(payload));
+  return null;
 }
 async function fetchOil(store, env, entries, stamp) {
   if (!env.OILPRICEAPI_KEY) return "OILPRICEAPI_KEY secret is not set \u2014 Brent oil skipped.";
@@ -732,20 +776,10 @@ async function runMarketReport(store, tg, env) {
   const entries = [];
   const warnings = [];
   try {
-    const { dollarRate, warning } = await fetchArzDigital(env, entries);
+    const warning = await fetchArzDigital(env, entries);
     if (warning) warnings.push(warning);
-    try {
-      await fetchCrypto(entries, dollarRate);
-    } catch (e) {
-      warnings.push(`CoinGecko: ${e.message}`);
-    }
   } catch (e) {
     warnings.push(`ArzDigital: ${e.message}`);
-    try {
-      await fetchCrypto(entries, null);
-    } catch (e2) {
-      warnings.push(`CoinGecko: ${e2.message}`);
-    }
   }
   try {
     const warning = await fetchOil(store, env, entries, stamp);
@@ -760,10 +794,67 @@ async function runMarketReport(store, tg, env) {
     title: "",
     sourceLabel: null,
     channelUsername,
-    includeSource: false
+    includeSource: false,
+    signatureBlankLine: true
   });
   await tg("sendMessage", { chat_id: channelId, text });
   return { published: true, channelId, assets: entries.map((e) => e.label), warnings };
+}
+
+// tgcloud/lib/aiLog.js
+var STATUS_EMOJI = {
+  published: "\u2705",
+  draft: "\u{1F4DD}",
+  rejected: "\u274C",
+  failed: "\u26A0\uFE0F",
+  new: "\u{1F195}"
+};
+function generatedTime(item) {
+  const parsed = Date.parse(item.ai?.generatedAt || item.createdAt || "");
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+function cleanHeadline(item) {
+  const firstLine = String(item.post || item.title || "(untitled)").split("\n").find((line) => line.trim()) || String(item.title || "(untitled)");
+  return firstLine.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim().slice(0, 100);
+}
+function summarizeAiUsage(items) {
+  const stats = /* @__PURE__ */ new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    const provider = item.ai?.provider;
+    const model = item.ai?.model;
+    if (!provider || !model) continue;
+    const key = `${provider} / ${model}`;
+    if (!stats.has(key)) {
+      stats.set(key, { key, provider, model, total: 0, published: 0, draft: 0, rejected: 0, failed: 0, new: 0 });
+    }
+    const stat = stats.get(key);
+    stat.total += 1;
+    if (Object.prototype.hasOwnProperty.call(stat, item.status)) stat[item.status] += 1;
+  }
+  return [...stats.values()].sort((a, b) => b.total - a.total || a.key.localeCompare(b.key));
+}
+function buildAiLog(items, limit = 10) {
+  const all = Array.isArray(items) ? items : [];
+  const generated = all.filter((item) => item.ai?.provider && item.ai?.model).sort((a, b) => generatedTime(b) - generatedTime(a) || (b.id || 0) - (a.id || 0));
+  if (generated.length === 0) {
+    return "\u{1F916} AI generation log\n\nNo AI metadata yet. New generated posts will appear here.";
+  }
+  const safeLimit = Math.min(Math.max(Number.isInteger(Number(limit)) ? Number(limit) : 10, 1), 10);
+  const lines = ["\u{1F916} AI generation log", "", "Provider / model totals:"];
+  for (const stat of summarizeAiUsage(all).slice(0, 5)) {
+    const outcomes = [`\u2705 ${stat.published} published`, `\u{1F4DD} ${stat.draft} draft`, `\u274C ${stat.rejected} rejected`];
+    if (stat.failed > 0) outcomes.push(`\u26A0\uFE0F ${stat.failed} failed`);
+    if (stat.new > 0) outcomes.push(`\u{1F195} ${stat.new} new`);
+    lines.push(`\u2022 ${stat.key} \u2014 ${stat.total} total | ${outcomes.join(" | ")}`);
+  }
+  lines.push("", "Recent posts:");
+  for (const item of generated.slice(0, safeLimit)) {
+    const time = String(item.ai.generatedAt || item.createdAt || "").slice(0, 16).replace("T", " ") || "unknown";
+    lines.push(`${STATUS_EMOJI[item.status] || "\u2022"} #${item.id} \u2014 ${item.ai.provider} / ${item.ai.model}
+   ${cleanHeadline(item)}
+   ${time} UTC`);
+  }
+  return lines.join("\n");
 }
 
 // cloudflare/src/handlers.js
@@ -780,6 +871,7 @@ var HELP = `\u{1F5DE} Iran Line \u2014 admin commands:
 /autopublish <on|off> \u2014 auto-publish important news
 /scan \u2014 scan sources now
 /market \u2014 post the market report now
+/ailog [1-10] \u2014 AI provider/model log
 /queue \u2014 review drafts
 /status \u2014 bot status
 
@@ -876,7 +968,7 @@ ${explainError(item.error)}`);
     }
     return reply(tg, message.chat.id, "\u{1F4E5} Received and processed. Result will appear in /queue or the channel.");
   }
-  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/market", "/queue"];
+  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/market", "/ailog", "/queue"];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, "\u26D4 Access denied \u2014 admin only.");
     switch (command) {
@@ -960,6 +1052,13 @@ Assets: ${result.assets.join(", ")}${warnings}`);
           return reply(tg, message.chat.id, `\u26A0\uFE0F Market report failed: ${e.message}`);
         }
       }
+      case "/ailog": {
+        const limit = args[0] === void 0 ? 10 : Number(args[0]);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+          return reply(tg, message.chat.id, "Usage: /ailog [1-10]");
+        }
+        return reply(tg, message.chat.id, buildAiLog(await store.listItems(), limit));
+      }
       case "/queue": {
         const drafts = (await store.listItems()).filter((i) => i.status === "draft").sort((a, b) => b.id - a.id).slice(0, 5);
         if (drafts.length === 0) return reply(tg, message.chat.id, "\u{1F4ED} Draft queue is empty.");
@@ -1019,6 +1118,7 @@ var COMMANDS = [
   { command: "autopublish", description: "Auto-publish important news (on|off)" },
   { command: "scan", description: "Scan sources now" },
   { command: "market", description: "Post market report now" },
+  { command: "ailog", description: "AI provider/model log" },
   { command: "queue", description: "Review drafts" },
   { command: "status", description: "Bot status" }
 ];

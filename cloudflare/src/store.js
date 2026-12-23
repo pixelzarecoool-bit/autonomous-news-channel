@@ -40,7 +40,9 @@ export function createStore(env) {
 
   async function getItemByGuid(guid) {
     const row = await DB.prepare('SELECT id, data FROM items WHERE guid = ?').bind(guid).first();
-    return row ? rowToItem(row) : null;
+    if (row) return rowToItem(row);
+    const expired = await getSetting(`expired:${guid}`, false);
+    return expired ? { guid, status: 'expired' } : null;
   }
 
   async function getItemById(id) {
@@ -62,5 +64,9 @@ export function createStore(env) {
     await DB.prepare('UPDATE items SET data = ? WHERE id = ?').bind(JSON.stringify(data), id).run();
   }
 
-  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getItemById, createItem, updateItem };
+  async function deleteItem(id) {
+    await DB.prepare('DELETE FROM items WHERE id = ?').bind(id).run();
+  }
+
+  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getItemById, createItem, updateItem, deleteItem };
 }

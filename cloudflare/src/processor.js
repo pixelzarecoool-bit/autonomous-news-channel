@@ -4,6 +4,7 @@ import { approvalKeyboard } from '../../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../../tgcloud/lib/text.js';
 import { explainError } from '../../tgcloud/lib/errors.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
+import { isStaleItem } from '../../tgcloud/lib/items.js';
 import { publishItem } from './publisher.js';
 import { resolveChannelUsername } from './channel.js';
 
@@ -13,6 +14,8 @@ function llmProvidersFromEnv(env) {
   groqKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'groq' : `groq-${i + 1}`, provider: 'groq', apiKey: key.trim(), model: env.GROQ_MODEL || null }));
   const geminiKeys = [env.GEMINI_API_KEY, ...(env.GEMINI_API_KEYS || '').split(',')].filter((k) => k && k.trim());
   geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'gemini' : `gemini-${i + 1}`, provider: 'gemini', apiKey: key.trim(), model: env.GEMINI_MODEL || null }));
+  const openRouterKeys = [env.OPENROUTER_API_KEY, ...(env.OPENROUTER_API_KEYS || '').split(',')].filter((k) => k && k.trim());
+  openRouterKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'openrouter' : `openrouter-${i + 1}`, provider: 'openrouter', apiKey: key.trim(), model: env.OPENROUTER_MODEL || null }));
   return providers;
 }
 
@@ -62,13 +65,14 @@ export async function processItem(store, tg, env, item) {
     return 'skipped';
   }
   try {
-    const { text, importance } = await generatePost({
+    const { text, importance, provider, model } = await generatePost({
       fetchFn: (url, opts) => fetch(url, opts),
       providers,
       item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName, sourceProfile: item.sourceProfile },
     });
     item.post = normalizePost(text);
     item.importance = importance;
+    item.ai = { provider, model, generatedAt: new Date().toISOString() };
     item.error = null;
     await resolveImage(item);
     const channelId = await store.getSetting('channel_id', null);
@@ -100,8 +104,26 @@ export async function processItem(store, tg, env, item) {
   return 'done';
 }
 
+export async function cleanupStaleItems(store, now = Date.now()) {
+  const items = await store.listItems();
+  const stale = items.filter((item) => isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs));
+  let cleaned = 0;
+  for (const item of stale) {
+    if (item.guid) await store.setSetting(`expired:${item.guid}`, true);
+    await store.deleteItem(item.id);
+    cleaned += 1;
+  }
+  return cleaned;
+}
+
 export async function scan(store, tg, env) {
-  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, errors: [] };
+  let cleaned = 0;
+  try {
+    cleaned = await cleanupStaleItems(store);
+  } catch (e) {
+    console.error('stale item cleanup failed', { error: e.message });
+  }
+  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, errors: [] };
   const sources = (await store.getSources()).filter((s) => s.type === 'rss' && s.active !== false);
   for (const source of sources) {
     try {
@@ -138,7 +160,9 @@ export async function scan(store, tg, env) {
     .filter((i) => i.status === 'new')
     .sort((a, b) => a.id - b.id)
     .slice(0, DEFAULTS.pendingPerScan);
-  for (const item of pending) {
+  for (let index = 0; index < pending.length; index += 1) {
+    const item = pending[index];
+    if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
     const result = await processItem(store, tg, env, item);
     if (result === 'rate_limited') {
       stats.rateLimited = true;
@@ -147,6 +171,7 @@ export async function scan(store, tg, env) {
     if (item.status !== 'new') stats.processed += 1;
   }
   const notices = [];
+  if (stats.cleaned > 0) notices.push(`🧹 Removed ${stats.cleaned} stale item(s) older than 3 days.`);
   if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
   for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
   for (const item of pending) {

@@ -3,7 +3,14 @@ import { buildPostText } from '../../tgcloud/lib/format.js';
 // Tehran 11:30, 14:30, 17:30, 20:30, 23:30 (UTC+3:30) expressed in UTC.
 export const MARKET_CRON = '0 8,11,14,17,20 * * *';
 
-const ARZ_SLUGS = ['united-states-dollar', 'gold-gerami-18', 'emami-gold'];
+const ARZ_ASSETS = [
+  { slug: 'united-states-dollar', emoji: '💵', label: 'دلار' },
+  { slug: 'gold-gerami-18', emoji: '🥇', label: 'طلا (گرم ۱۸)' },
+  { slug: 'emami-gold', emoji: '🪙', label: 'سکه امامی' },
+  { slug: 'bitcoin', emoji: '₿', label: 'بیت‌کوین' },
+  { slug: 'tether', emoji: '💲', label: 'تتر' },
+];
+const ARZ_SLUGS = ARZ_ASSETS.map((asset) => asset.slug);
 
 export function formatNumber(value, maxFractionDigits = 0) {
   return Number(value).toLocaleString('fa-IR', { maximumFractionDigits: maxFractionDigits });
@@ -12,7 +19,7 @@ export function formatNumber(value, maxFractionDigits = 0) {
 export function changeText(pct) {
   if (typeof pct !== 'number' || !Number.isFinite(pct)) return '';
   const rounded = Math.round(pct * 10) / 10;
-  const emoji = rounded > 0 ? '📈' : rounded < 0 ? '📉' : '➖';
+  const emoji = rounded > 0 ? '🟢' : rounded < 0 ? '🔴' : '➖';
   const num = formatNumber(Math.abs(rounded), 1);
   return `${emoji} ${num}٪`;
 }
@@ -23,11 +30,11 @@ export function tehranStamp(now = new Date()) {
 }
 
 export function buildMarketText(entries, timeLabel) {
-  const lines = [`💰 گزارش بازار — ${timeLabel}`];
+  const lines = [`<b>💰 گزارش بازار | ${timeLabel}</b>`, ''];
   for (const entry of entries) {
     const digits = entry.unit === 'دلار' ? 2 : 0;
     const change = changeText(entry.changePct);
-    lines.push(`${entry.emoji} ${entry.label}: ${formatNumber(entry.price, digits)} ${entry.unit}${change ? ` ${change}` : ''}`);
+    lines.push(`${entry.emoji} <b>${entry.label}</b>: ${formatNumber(entry.price, digits)} ${entry.unit}${change ? ` ${change}` : ''}`);
   }
   return lines.join('\n');
 }
@@ -52,47 +59,35 @@ export function parseOilResponse(payload) {
   };
 }
 
+export function parseArzDigitalResponse(payload) {
+  if (payload?.status !== 'success' || !payload?.data) {
+    throw new Error('ArzDigital: unexpected response.');
+  }
+  const entries = [];
+  for (const asset of ARZ_ASSETS) {
+    const item = payload.data[asset.slug];
+    if (item && Number.isFinite(item.price_irt)) {
+      entries.push({
+        emoji: asset.emoji,
+        label: asset.label,
+        price: item.price_irt,
+        unit: 'تومان',
+        changePct: item.change_irt_24h ?? item.change_24h,
+      });
+    }
+  }
+  return entries;
+}
+
 async function fetchArzDigital(env, entries) {
-  if (!env.ARZDIGITAL_API_KEY) return { dollarRate: null, warning: 'ARZDIGITAL_API_KEY secret is not set — dollar/gold/coin skipped.' };
+  if (!env.ARZDIGITAL_API_KEY) return 'ARZDIGITAL_API_KEY secret is not set — dollar/gold/coin/crypto skipped.';
   const res = await fetch(`https://api.arzdigital.com/v1/prices?slugs=${ARZ_SLUGS.join(',')}`, {
     headers: { 'X-API-Key': env.ARZDIGITAL_API_KEY },
   });
   if (!res.ok) throw new Error(`ArzDigital HTTP ${res.status}`);
   const payload = await res.json();
-  const data = payload?.data || {};
-  let dollarRate = null;
-  const dollar = data['united-states-dollar'];
-  if (dollar && Number.isFinite(dollar.price_irt)) {
-    dollarRate = dollar.price_irt;
-    entries.push({ emoji: '💵', label: 'دلار', price: dollar.price_irt, unit: 'تومان', changePct: dollar.change_irt_24h });
-  }
-  const gold = data['gold-gerami-18'];
-  if (gold && Number.isFinite(gold.price_irt)) {
-    entries.push({ emoji: '💛', label: 'طلا (گرم ۱۸)', price: gold.price_irt, unit: 'تومان', changePct: gold.change_irt_24h });
-  }
-  const emami = data['emami-gold'];
-  if (emami && Number.isFinite(emami.price_irt)) {
-    entries.push({ emoji: '🪙', label: 'سکه امامی', price: emami.price_irt, unit: 'تومان', changePct: emami.change_irt_24h });
-  }
-  return { dollarRate, warning: null };
-}
-
-async function fetchCrypto(entries, dollarRate) {
-  const res = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,tether&vs_currencies=usd&include_24h_change=true');
-  if (!res.ok) throw new Error(`CoinGecko HTTP ${res.status}`);
-  const data = await res.json();
-  const assets = [
-    { key: 'bitcoin', emoji: '₿', label: 'بیت‌کوین' },
-    { key: 'tether', emoji: '💲', label: 'تتر' },
-  ];
-  for (const asset of assets) {
-    const usd = data?.[asset.key]?.usd;
-    if (!Number.isFinite(usd)) continue;
-    const changePct = data?.[asset.key]?.usd_24h_change;
-    entries.push(dollarRate
-      ? { emoji: asset.emoji, label: asset.label, price: usd * dollarRate, unit: 'تومان', changePct }
-      : { emoji: asset.emoji, label: asset.label, price: usd, unit: 'دلار', changePct });
-  }
+  entries.push(...parseArzDigitalResponse(payload));
+  return null;
 }
 
 async function fetchOil(store, env, entries, stamp) {
@@ -122,20 +117,10 @@ export async function runMarketReport(store, tg, env) {
   const warnings = [];
 
   try {
-    const { dollarRate, warning } = await fetchArzDigital(env, entries);
+    const warning = await fetchArzDigital(env, entries);
     if (warning) warnings.push(warning);
-    try {
-      await fetchCrypto(entries, dollarRate);
-    } catch (e) {
-      warnings.push(`CoinGecko: ${e.message}`);
-    }
   } catch (e) {
     warnings.push(`ArzDigital: ${e.message}`);
-    try {
-      await fetchCrypto(entries, null);
-    } catch (e2) {
-      warnings.push(`CoinGecko: ${e2.message}`);
-    }
   }
 
   try {
@@ -154,6 +139,7 @@ export async function runMarketReport(store, tg, env) {
     sourceLabel: null,
     channelUsername,
     includeSource: false,
+    signatureBlankLine: true,
   });
   await tg('sendMessage', { chat_id: channelId, text });
   return { published: true, channelId, assets: entries.map((e) => e.label), warnings };

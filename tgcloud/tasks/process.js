@@ -17,7 +17,7 @@ export default async function (input, ctx) {
     return;
   }
   try {
-    const { text, importance } = await generatePost({
+    const { text, importance, provider, model } = await generatePost({
       fetchFn: fetch,
       providers,
       item: { title: item.title, content: item.content, url: item.url, sourceName: item.raw?.sourceName },
@@ -25,16 +25,17 @@ export default async function (input, ctx) {
     const channelId = await getSetting('channel_id', null);
     const autoPublish = await getSetting('auto_publish', DEFAULTS.autoPublish);
     const isForward = item.sourceId === 'forward';
+    const raw = { ...item.raw, ai: { provider, model, generatedAt: new Date().toISOString() } };
     const publishDirectly = autoPublish && channelId !== null && !isForward && importance === 'high';
     if (publishDirectly) {
       await publishItem({ ...item, post: text }, { channelId });
       await db.update(items)
-        .set({ post: text, status: 'published', publishedAt: new Date(), error: null })
+        .set({ post: text, status: 'published', publishedAt: new Date(), error: null, raw })
         .where(eq(items.id, item.id))
         .run();
     } else {
       await db.update(items)
-        .set({ post: text, status: 'draft', error: null })
+        .set({ post: text, status: 'draft', error: null, raw })
         .where(eq(items.id, item.id))
         .run();
       const reason = isForward ? 'فوروارد شما' : `اهمیت: ${importance === 'high' ? 'زیاد' : 'کم'}`;

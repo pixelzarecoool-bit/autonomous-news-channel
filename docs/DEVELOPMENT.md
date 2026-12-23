@@ -19,6 +19,8 @@ npm test
 
 Runs `node --test` over `tests/`. Pure shared libs live in `tgcloud/lib/` and must stay free of runtime SDK imports so tests and all runtimes can use them. Add tests for every change to those libs.
 
+Scans automatically delete unapproved `new`, `draft`, `failed`, and `rejected` items older than **three days**. Published items are preserved, and `expired:<guid>` tombstones prevent deleted stories from being ingested again; no schema migration is required.
+
 ## Building the Cloudflare bundle
 
 ```bash
@@ -33,7 +35,7 @@ Always rebuild `cloudflare/worker.bundle.js` after changing `cloudflare/src/` or
 
 1. **D1** → create database → run `cloudflare/schema.sql` in its Console.
 2. **Workers → Create → Handler Editor** → paste `cloudflare/worker.bundle.js` → Deploy.
-3. **Settings → Variables** → D1 binding named `DB` (or `DB_BINDING` — both accepted) → select the database; add secrets `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`, `GROQ_MODEL`, `GEMINI_MODEL`), and `WEBHOOK_SETUP_KEY` (any random one-time password). To use **multiple LLM keys for fallback**, store a comma-separated list in `GROQ_API_KEYS` (and `GEMINI_API_KEYS`). HTTP 429 rate limits are handled without burning item retries — the scan stops early and items retry on a later run. **Market report keys**: `ARZDIGITAL_API_KEY` (free at console.arzdigital.com — 300 credits/day, 1 credit per `/v1/prices` call) enables dollar/gold/Emami; `OILPRICEAPI_KEY` (free at oilpriceapi.com) optionally enables Brent oil; BTC/Tether need no key (CoinGecko). Create keys yourself and store them as secrets — never paste them in chat.
+3. **Settings → Variables** → D1 binding named `DB` (or `DB_BINDING` — both accepted) → select the database; add secrets `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`, `GROQ_MODEL`, `GEMINI_MODEL`), and `WEBHOOK_SETUP_KEY` (any random one-time password). To use **multiple LLM keys for fallback**, store comma-separated lists in `GROQ_API_KEYS`, `GEMINI_API_KEYS`, or `OPENROUTER_API_KEYS` (optional `OPENROUTER_MODEL`). HTTP 429 rate limits don't burn item retries: provider attempts and scan items have a one-second gap, the scan stops early, and items retry on a later run. **Market report keys**: `ARZDIGITAL_API_KEY` (free at console.arzdigital.com — 300 credits/day, one `/v1/prices` call for dollar/gold/Emami/BTC/Tether) enables all five Iran/crypto assets; `OILPRICEAPI_KEY` (free at oilpriceapi.com) optionally enables Brent oil. Create keys yourself and store them as secrets — never paste them in chat.
 4. **Triggers → Add Cron** → `*/30 * * * *` (news scan) **and** `0 8,11,14,17,20 * * *` (market reports — Tehran 11:30 / 14:30 / 17:30 / 20:30 / 23:30). The Free plan allows 5 cron triggers per account; this Worker uses 2. If you deploy the bundle from the dashboard, add both crons in the dashboard trigger settings too — editing `wrangler.toml` alone does not configure a dashboard-deployed Worker.
 5. Open `https://<worker-url>/register?key=<WEBHOOK_SETUP_KEY>` once — sets the Telegram webhook **and** the slash command menu. Revisit after each deploy to refresh the menu.
 6. In Telegram: `/setup` → forward a channel post (auto-sets channel + `@username` signature) → `/autopublish on` → `/scan`.
@@ -42,7 +44,7 @@ Always rebuild `cloudflare/worker.bundle.js` after changing `cloudflare/src/` or
 
 ### GitHub Actions (alternative)
 
-1. Repo **Settings → Secrets and variables → Actions** → add `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`).
+1. Repo **Settings → Secrets and variables → Actions** → add `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`, `OPENROUTER_API_KEY`).
 2. **Settings → Actions → General → Workflow permissions** → **Read and write** (the bot commits its state to `state/state.json`).
 3. Merge, then in Telegram: `/start`, `/setup`, forward a channel post, `/autopublish on`.
 4. Scans run every 30 min; commands/approvals are polled every 10 min. Scheduled workflows can be delayed or auto-disabled on public repos after idle periods — re-enable in the Actions tab if needed.
@@ -62,9 +64,11 @@ If @BotFather shows **Serverless** for your bot: `npm install`, `npx tgcloud log
 
 ## Bot commands (admin only)
 
-`/start` `/help` `/setup` `/setchannel` `/setusername` `/source` `/addsource` `/sourcelist` `/deletesource` `/autopublish` `/scan` `/market` `/queue` `/status`
+`/start` `/help` `/setup` `/setchannel` `/setusername` `/source` `/addsource` `/sourcelist` `/deletesource` `/autopublish` `/scan` `/market` `/ailog` `/queue` `/status`
 
 `/market` posts the market report to the channel immediately (dollar, Tether, gold, Emami coin, Bitcoin, Brent oil with 24h change %, no source line). Scheduled market reports run 5× daily at Tehran 11:30 / 14:30 / 17:30 / 20:30 / 23:30 via cron `0 8,11,14,17,20 * * *`. The report is a deterministic Persian template — no LLM or Workers AI is used for it.
+
+`/ailog [1-10]` is an admin-only AI observability log. It shows recent AI-generated headlines with provider, model, timestamp, and status, plus totals by provider/model for published, draft, rejected, failed, and new items. Metadata is stored on each item as `ai.provider`, `ai.model`, and `ai.generatedAt`; it is not added to public channel posts.
 
 `/setusername` without arguments shows the current signature (`off` clears it). `/source on|off` toggles the `منبع:` label in posts for debugging or restyling.
 
