@@ -17,7 +17,7 @@ const COMMANDS = [
   { command: 'autopublish', description: 'Auto-publish important news (on|off)' },
   { command: 'scan', description: 'Scan sources now' },
   { command: 'market', description: 'Post market report now' },
-  { command: 'ailog', description: 'AI provider/model log' },
+  { command: 'ailog', description: 'Detailed AI/source generation log' },
   { command: 'queue', description: 'Review drafts' },
   { command: 'status', description: 'Bot status' },
 ];

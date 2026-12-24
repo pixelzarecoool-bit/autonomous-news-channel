@@ -1038,13 +1038,55 @@ var STATUS_EMOJI = {
   failed: "\u26A0\uFE0F",
   new: "\u{1F195}"
 };
+var AI_LOG_DEFAULT_LIMIT = 5;
+var AI_LOG_MAX_LIMIT = 10;
+var MAX_LOG_CHARS = 3900;
 function generatedTime(item) {
   const parsed = Date.parse(item.ai?.generatedAt || item.createdAt || "");
   return Number.isFinite(parsed) ? parsed : 0;
 }
-function cleanHeadline(item) {
+function cleanText(value, maxLength = 100) {
+  return String(value || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim().slice(0, maxLength);
+}
+function headline(item) {
   const firstLine = String(item.post || item.title || "(untitled)").split("\n").find((line) => line.trim()) || String(item.title || "(untitled)");
-  return firstLine.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim().slice(0, 100);
+  return cleanText(firstLine, 100);
+}
+function sourceText(item) {
+  const id = item.sourceId || "unknown";
+  const name = item.sourceLabel || item.sourceName || (item.sourceId === "forward" ? "Forwarded post" : id);
+  const cleanName = cleanText(name, 60);
+  const cleanId = cleanText(id, 60);
+  if (item.sourceId === "forward") return `Forward from ${cleanName} (${cleanId})`;
+  return cleanName === cleanId ? cleanId : `${cleanName} (${cleanId})`;
+}
+function mediaLabel(item) {
+  if (item.videoFileId || item.raw?.videoFileId) return "video";
+  if (item.photoFileId || item.imageUrl || item.raw?.photoFileId || item.raw?.imageUrl) return "photo";
+  return "none";
+}
+function tehranTime(value) {
+  const parsed = Date.parse(value || "");
+  if (!Number.isFinite(parsed)) return "unknown";
+  return `${new Date(parsed + 3.5 * 60 * 60 * 1e3).toISOString().slice(0, 16).replace("T", " ")} Tehran`;
+}
+function statusLabel(status) {
+  return { published: "Published", draft: "Draft", rejected: "Rejected", failed: "Failed", new: "New" }[status] || "Unknown";
+}
+function formatEntry(item, index) {
+  const status = item.status || "unknown";
+  const lines = [
+    `${index + 1}) ${STATUS_EMOJI[status] || "\u2022"} #${item.id ?? "?"} \u2014 ${statusLabel(status)}`,
+    `   Headline: ${headline(item)}`,
+    `   Source: ${sourceText(item)}`,
+    `   AI: ${cleanText(item.ai.provider, 40)} / ${cleanText(item.ai.model, 70)}`,
+    `   Original: ${cleanText(item.title || "(untitled)", 100)}`
+  ];
+  if (item.url) lines.push(`   Link: ${cleanText(item.url, 120)}`);
+  lines.push(`   Time: ${tehranTime(item.ai.generatedAt || item.createdAt)} | Importance: ${item.importance || "unknown"} | Retries: ${item.retries || 0}`);
+  if (item.status === "published" && item.publishedAt) lines.push(`   Published: ${tehranTime(item.publishedAt)}`);
+  lines.push(`   Media: ${mediaLabel(item)}`);
+  return lines.join("\n");
 }
 function summarizeAiUsage(items) {
   const stats = /* @__PURE__ */ new Map();
@@ -1062,28 +1104,38 @@ function summarizeAiUsage(items) {
   }
   return [...stats.values()].sort((a, b) => b.total - a.total || a.key.localeCompare(b.key));
 }
-function buildAiLog(items, limit = 10) {
+function buildAiLog(items, limit = AI_LOG_DEFAULT_LIMIT) {
   const all = Array.isArray(items) ? items : [];
   const generated = all.filter((item) => item.ai?.provider && item.ai?.model).sort((a, b) => generatedTime(b) - generatedTime(a) || (b.id || 0) - (a.id || 0));
   if (generated.length === 0) {
     return "\u{1F916} AI generation log\n\nNo AI metadata yet. New generated posts will appear here.";
   }
-  const safeLimit = Math.min(Math.max(Number.isInteger(Number(limit)) ? Number(limit) : 10, 1), 10);
-  const lines = ["\u{1F916} AI generation log", "", "Provider / model totals:"];
-  for (const stat of summarizeAiUsage(all).slice(0, 5)) {
+  const numericLimit = Number(limit);
+  const safeLimit = Math.min(Math.max(Number.isInteger(numericLimit) ? numericLimit : AI_LOG_DEFAULT_LIMIT, 1), AI_LOG_MAX_LIMIT);
+  const headerLines = ["\u{1F916} AI generation log", "", "\u{1F4CA} Model totals:"];
+  for (const stat of summarizeAiUsage(all).slice(0, 3)) {
     const outcomes = [`\u2705 ${stat.published} published`, `\u{1F4DD} ${stat.draft} draft`, `\u274C ${stat.rejected} rejected`];
     if (stat.failed > 0) outcomes.push(`\u26A0\uFE0F ${stat.failed} failed`);
     if (stat.new > 0) outcomes.push(`\u{1F195} ${stat.new} new`);
-    lines.push(`\u2022 ${stat.key} \u2014 ${stat.total} total | ${outcomes.join(" | ")}`);
+    headerLines.push(`\u2022 ${stat.key} \u2014 ${stat.total} total | ${outcomes.join(" | ")}`);
   }
-  lines.push("", "Recent posts:");
-  for (const item of generated.slice(0, safeLimit)) {
-    const time = String(item.ai.generatedAt || item.createdAt || "").slice(0, 16).replace("T", " ") || "unknown";
-    lines.push(`${STATUS_EMOJI[item.status] || "\u2022"} #${item.id} \u2014 ${item.ai.provider} / ${item.ai.model}
-   ${cleanHeadline(item)}
-   ${time} UTC`);
+  const entries = generated.slice(0, safeLimit).map(formatEntry);
+  const legacyCount = all.length - generated.length;
+  const render = (selected2, truncated = false) => {
+    const lines = [...headerLines, "", "\u{1F4F0} Recent generations (newest first):", "", selected2.join("\n\n")];
+    if (selected2.length < generated.length) lines.push("", `\u2026 Showing ${selected2.length} of ${generated.length} recent generations.`);
+    if (legacyCount > 0) lines.push("", `${legacyCount} older item(s) without AI metadata were omitted.`);
+    if (truncated) lines.push("", "\u2026 Log truncated; use a smaller /ailog limit.");
+    return lines.join("\n");
+  };
+  let selected = entries;
+  let text = render(selected);
+  while (selected.length > 1 && text.length > MAX_LOG_CHARS) {
+    selected = selected.slice(0, -1);
+    text = render(selected, true);
   }
-  return lines.join("\n");
+  if (text.length > MAX_LOG_CHARS) return `${text.slice(0, MAX_LOG_CHARS - 1)}\u2026`;
+  return text;
 }
 
 // cloudflare/src/handlers.js
@@ -1100,7 +1152,7 @@ var HELP = `\u{1F5DE} Iran Line \u2014 admin commands:
 /autopublish <on|off> \u2014 auto-publish important news
 /scan \u2014 scan sources now
 /market \u2014 post the market report now
-/ailog [1-10] \u2014 AI provider/model log
+/ailog [1-10] \u2014 detailed AI/source log (default 5)
 /queue \u2014 review drafts
 /status \u2014 bot status
 
@@ -1291,7 +1343,7 @@ Assets: ${result.assets.join(", ")}${warnings}`);
         }
       }
       case "/ailog": {
-        const limit = args[0] === void 0 ? 10 : Number(args[0]);
+        const limit = args[0] === void 0 ? 5 : Number(args[0]);
         if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
           return reply(tg, message.chat.id, "Usage: /ailog [1-10]");
         }
@@ -1364,7 +1416,7 @@ var COMMANDS = [
   { command: "autopublish", description: "Auto-publish important news (on|off)" },
   { command: "scan", description: "Scan sources now" },
   { command: "market", description: "Post market report now" },
-  { command: "ailog", description: "AI provider/model log" },
+  { command: "ailog", description: "Detailed AI/source generation log" },
   { command: "queue", description: "Review drafts" },
   { command: "status", description: "Bot status" }
 ];
