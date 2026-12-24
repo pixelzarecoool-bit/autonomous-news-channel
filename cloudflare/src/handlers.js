@@ -9,6 +9,7 @@ import { processItem, purgeSourceItems, scan } from './processor.js';
 import { setChannel, resolveChannelUsername } from './channel.js';
 import { runMarketReport } from './market.js';
 import { buildAiLog } from '../../tgcloud/lib/aiLog.js';
+import { buildSourceStatsReport, totalSourceFetches } from '../../tgcloud/lib/sourceStats.js';
 import { dedupMetadata, findDuplicate } from '../../tgcloud/lib/dedup.js';
 
 const HELP = `🗞 Iran Line — Control Room
@@ -21,6 +22,7 @@ Use the buttons below or these admin commands:
 /source <on|off> — show/hide source label in posts
 /addsource <rss_url> [name] — add RSS source
 /sourcelist — list sources
+/sourcestats — per-source fetch and queue statistics
 /deletesource <id> — delete source
 /autopublish <on|off> — auto-publish important news
 /scan — process the next lightweight source batch
@@ -36,6 +38,7 @@ const MENU_COMMANDS = {
   queue: '/queue',
   status: '/status',
   sources: '/sourcelist',
+  sourceStats: '/sourcestats',
   ailog: '/ailog',
   market: '/market',
 };
@@ -102,13 +105,15 @@ export async function handleMessage(store, tg, env, message) {
       .map((source) => `${source.name} (P${source.priority || 50})`)
       .join(', ');
     const lastError = last?.errors?.[0] ? `\nLast error: ${String(last.errors[0]).slice(0, 180)}` : '';
+    const hasSourceStats = Boolean(last?.sourceStats && Object.keys(last.sourceStats).length > 0);
+    const trackedFetches = totalSourceFetches(last?.sourceStats || {});
     return reply(tg, message.chat.id, `📊 Iran Line Control Room
 
 Destination: ${channelId ?? '❌ not set'} | Auto-publish: ${autoPublish ? '✅ on' : '⏸ off'}
 Sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
 Top priority: ${topSources || 'none'}
 New: ${count('new')} | Drafts: ${count('draft')} | Published: ${count('published')}
-Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors${last.sources?.length ? ` | ${last.sources.join(', ')}` : ''}` : 'not run yet'}${lastError}
+${hasSourceStats ? `Tracked fetches: ${trackedFetches} | /sourcestats for per-source breakdown\n` : ''}Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors${last.sources?.length ? ` | ${last.sources.join(', ')}` : ''}` : 'not run yet'}${lastError}
 Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { reply_markup: adminMenuKeyboard() });
   }
 
@@ -163,7 +168,7 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
     return reply(tg, message.chat.id, '📥 Received and processed. Result will appear in /queue or the channel.');
   }
 
-  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/market', '/ailog', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/sourcestats', '/deletesource', '/autopublish', '/scan', '/market', '/ailog', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, '⛔ Access denied — admin only.');
     switch (command) {
@@ -219,6 +224,14 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
         sources.push(source);
         await store.setSources(sources);
         return reply(tg, message.chat.id, `✅ Source added: ${name}\nPriority: ${source.priority || 50} | ${REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || 'Auto important'}`);
+      }
+      case '/sourcestats': {
+        const [sources, last, items] = await Promise.all([
+          store.getSources(),
+          store.getSetting('last_scan', null),
+          store.listItems(),
+        ]);
+        return reply(tg, message.chat.id, buildSourceStatsReport(last?.sourceStats || {}, sources, items));
       }
       case '/sourcelist': {
         const sources = await store.getSources();

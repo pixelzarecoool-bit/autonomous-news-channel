@@ -15,7 +15,7 @@ Full documentation (keep it updated with every change):
 
 | Path | What it is |
 |---|---|
-| `tgcloud/lib/` | **Pure shared modules** — `config.js`, `sourcePolicy.js`, `http.js`, `rss.js`, `dedup.js`, `format.js`, `llm.js`, `text.js`, `items.js`, `aiLog.js`. No runtime SDK imports; unit tested. |
+| `tgcloud/lib/` | **Pure shared modules** — `config.js`, `sourcePolicy.js`, `sourceStats.js`, `http.js`, `rss.js`, `dedup.js`, `format.js`, `llm.js`, `text.js`, `items.js`, `aiLog.js`. No runtime SDK imports; unit tested. |
 | `tgcloud/` | Telegram Serverless edition (schema, handlers, tasks) — optional runtime |
 | `cloudflare/src/` | Cloudflare Worker runtime (primary): `worker.js`, `store.js` (D1), `telegram.js`, `processor.js`, `handlers.js`, `publisher.js`, `channel.js`, `market.js` |
 | `cloudflare/worker.bundle.js` | Single-file esbuild bundle deployed to the dashboard — **rebuild after any src/lib change** |
@@ -25,7 +25,7 @@ Full documentation (keep it updated with every change):
 
 ## Rules that bite
 
-- **Pure libs stay pure**: nothing in `tgcloud/lib/{config,sourcePolicy,http,rss,dedup,format,llm,text,items,aiLog}.js` may import `sdk` or runtime-specific modules — tests and all runtimes depend on that.
+- **Pure libs stay pure**: nothing in `tgcloud/lib/{config,sourcePolicy,sourceStats,http,rss,dedup,format,llm,text,items,aiLog}.js` may import `sdk` or runtime-specific modules — tests and all runtimes depend on that.
 - **Telegram formatting**: sends use `parse_mode: HTML`; only `<b>` tags are allowed (`sanitizeHtml` escapes everything else). `directionSafe` isolates Latin/digit runs while skipping tags/entities; `normalizePost` merges emoji-only first lines. Standard posts contain a bold headline, one blank line, one brief friendly paragraph, and a blank line before the channel signature. Only genuinely one-line original Telegram incident reports use the urgent one-line `گزارش مردمی` or `شایعه` format; multi-paragraph Telegram posts use the standard template.
 - **Deduplication**: `dedup.js` canonicalizes URLs (tracking parameters, protocol/host variants, trailing slashes) and computes Persian-aware title/content fingerprints with a three-day story window. GUID and canonical URL tombstones are permanent; inactive-source queued items are removed without deleting published history. Cloudflare scans use batched exact-key D1 queries, a reusable index and bounded recent history. Fuzzy story matching is cross-source only; same-source posts require exact matches. Scans are serialized with a short-lived lock, and scheduled scans check every active source with bounded per-feed items.
 - **No source links in posts**: sources appear only as `منبع: <label>` text plus the `@channel` signature; URLs are internal only (dedup, image lookup).
@@ -35,7 +35,7 @@ Full documentation (keep it updated with every change):
 - **Source preset migration**: the first Cloudflare source read after the preset update migrates non-empty legacy lists once, adding missing presets and retiring `isna`, `hamshahri`, `tabnak`, and `zoomit`; empty lists are marked current and never auto-repopulated. Published history is preserved and retired queued items are cleaned on the next scan.
 - **Stale queue cleanup**: scans delete unapproved `new`, `draft`, `failed`, and `rejected` items older than three days, preserve published items, and write `expired:<guid>` plus canonical URL tombstones. `/deletesource` and scans also remove queued items whose source is no longer configured.
 - **AI observability**: successful generations store `ai.provider`, `ai.model`, and `ai.generatedAt` on the item. Admin-only `/ailog [1-10]` defaults to 5 detailed recent entries with original/source attribution, Tehran timestamps, status, importance, retries, media type, and provider/model totals; source metadata remains visible when public `/source` labeling is off, and public channel posts do not expose this metadata.
-- **Admin Control Room**: `/start` and `/help` expose inline quick actions; `/status` shows priority sources, scan mode/source coverage and lock remaining time; `/sourcelist` shows policy/media metadata; `/scan` reports source coverage and triage/dedup counts. Bot interactions stay English while channel posts stay Persian.
+- **Admin Control Room**: `/start` and `/help` expose inline quick actions; `/status` shows priority sources, scan mode/source coverage, tracked-fetch total and lock remaining time; `/sourcelist` shows policy/media metadata; **`/sourcestats`** shows cumulative per-source fetched/new/duplicate/error counts, current queue/published outcomes and latest scan; `/scan` reports source coverage and triage/dedup counts. Bot interactions stay English while channel posts stay Persian.
 - **Secrets**: never commit or paste tokens/keys — platform secrets only.
 - **Every PR must update docs** (README, `docs/`, `AGENTS.md`) — see `.github/PULL_REQUEST_TEMPLATE.md`.
 - **Verify before pushing**: `npm test`, rebuild the bundle with esbuild, `node --check` runtime files.

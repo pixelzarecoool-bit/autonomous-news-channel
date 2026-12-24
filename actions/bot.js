@@ -12,12 +12,13 @@ import { isStaleItem } from '../tgcloud/lib/items.js';
 import { buildAiLog } from '../tgcloud/lib/aiLog.js';
 import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../tgcloud/lib/dedup.js';
 import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItemsRoundRobin } from '../tgcloud/lib/sourcePolicy.js';
+import { ensureSourceScanStat, finalizeSourceStats, buildSourceStatsReport, totalSourceFetches } from '../tgcloud/lib/sourceStats.js';
 import { fetchWithTimeout, readResponseBytes } from '../tgcloud/lib/http.js';
 
 const STATE_PATH = process.env.STATE_PATH || 'state/state.json';
 const DRY_RUN = process.env.DRY_RUN === '1';
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
-const MENU_COMMANDS = { scan: '/scan', queue: '/queue', status: '/status', sources: '/sourcelist', ailog: '/ailog' };
+const MENU_COMMANDS = { scan: '/scan', queue: '/queue', status: '/status', sources: '/sourcelist', sourceStats: '/sourcestats', ailog: '/ailog' };
 const REVIEW_MODE_LABELS = { auto_important: 'Auto important', important_only: 'Important only', admin_review: 'Admin review', draft_only: 'Draft only' };
 
 const HELP = `🗞 Iran Line — Control Room
@@ -30,6 +31,7 @@ Use the buttons below or these admin commands:
 /source <on|off> — show/hide source label in posts
 /addsource <rss_url> [name] — add RSS source
 /sourcelist — list sources
+/sourcestats — per-source fetch and queue statistics
 /deletesource <id> — delete source
 /autopublish <on|off> — auto-publish important news
 /scan — process the next lightweight source batch
@@ -52,6 +54,7 @@ function defaultState() {
     items: {},
     expiredGuids: {},
     lastScan: null,
+    sourceStats: {},
     scanLock: null,
     scanCursor: 0,
     pendingCursor: 0,
@@ -326,6 +329,8 @@ async function processItem(state, item, options = {}) {
 async function scanUnlocked(state, options = {}) {
   const scheduled = Boolean(options.scheduled);
   const now = Date.now();
+  const previousSourceStats = state.sourceStats || state.lastScan?.sourceStats || {};
+  const currentSourceStats = {};
   if (!state.expiredGuids) state.expiredGuids = {};
   let cleaned = 0;
   for (const [guid, item] of Object.entries(state.items)) {
@@ -357,6 +362,7 @@ async function scanUnlocked(state, options = {}) {
   stats.nextCursor = selection.nextCursor;
   const index = createDedupIndex(Object.values(state.items));
   for (const source of selection.sources) {
+    const sourceStat = ensureSourceScanStat(currentSourceStats, source.id);
     try {
       const res = await fetchWithTimeout(fetch, source.url, {}, DEFAULTS.fetchTimeoutMs);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -366,6 +372,7 @@ async function scanUnlocked(state, options = {}) {
         : DEFAULTS.feedItemLimit;
       const feedItems = parseFeed(xml, { limit: feedLimit, sanitizeTelegramMirror: Boolean(source.telegramMirror) });
       stats.fetched += feedItems.length;
+      sourceStat.fetched += feedItems.length;
       for (const feedItem of feedItems) {
         const candidate = {
           guid: itemGuid(feedItem, source.id),
@@ -394,11 +401,13 @@ async function scanUnlocked(state, options = {}) {
         }
         const permanentKeys = permanentDedupKeys(candidate);
         if (permanentKeys.some((key) => state.expiredGuids?.[key])) {
+          sourceStat.duplicates += 1;
           stats.duplicates += 1;
           continue;
         }
         const duplicate = findDuplicate(candidate, null, { now, index });
         if (duplicate) {
+          sourceStat.duplicates += 1;
           stats.duplicates += 1;
           for (const key of permanentKeys) state.expiredGuids[key] = true;
           continue;
@@ -406,10 +415,13 @@ async function scanUnlocked(state, options = {}) {
         candidate.id = state.nextItemId++;
         state.items[candidate.guid] = candidate;
         addDedupItem(index, candidate);
+        sourceStat.inserted += 1;
         stats.inserted += 1;
         if (triage.skip || candidate.status === 'rejected') stats.triageSkipped += 1;
       }
     } catch (e) {
+      sourceStat.errors += 1;
+      sourceStat.error = e.message;
       stats.errors.push(`${source.name || source.url}: ${e.message}`);
       console.error('feed fetch failed', { source: source.name || source.url, error: e.message });
     }
@@ -445,6 +457,8 @@ async function scanUnlocked(state, options = {}) {
   for (const item of pending) {
     if (item.status === 'failed') notices.push(`❌ Item #${item.id}: ${item.error} — ${explainError(item.error)}`);
   }
+  stats.sourceStats = finalizeSourceStats(previousSourceStats, currentSourceStats, selection.sources, stats.time);
+  state.sourceStats = stats.sourceStats;
   state.lastScan = stats;
   if (!scheduled && notices.length > 0) {
     await notifyAdmins(state, `📊 Scan batch — ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates\n\n${notices.join('\n')}`);
@@ -512,13 +526,16 @@ async function handleMessage(state, message) {
     const lockSeconds = state.scanLock?.expiresAt ? Math.max(0, Math.ceil((state.scanLock.expiresAt - Date.now()) / 1000)) : null;
     const topSources = [...state.sources].sort((a, b) => (b.priority || 50) - (a.priority || 50)).slice(0, 3).map((source) => `${source.name} (P${source.priority || 50})`).join(', ');
     const lastError = last?.errors?.[0] ? `\nLast error: ${String(last.errors[0]).slice(0, 180)}` : '';
+    const sourceStats = state.sourceStats || last?.sourceStats || {};
+    const hasSourceStats = Object.keys(sourceStats).length > 0;
+    const trackedFetches = totalSourceFetches(sourceStats);
     return reply(message.chat.id, `📊 Iran Line Control Room
 
 Destination: ${state.channelId ?? '❌ not set'} | Auto-publish: ${state.autoPublish ? '✅ on' : '⏸ off'}
 Sources: ${state.sources.length} (${state.sources.filter((source) => source.active !== false).length} active)
 Top priority: ${topSources || 'none'}
 New: ${counts.new || 0} | Drafts: ${counts.draft || 0} | Published: ${counts.published || 0}
-Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors` : 'not run yet'}${lastError}
+${hasSourceStats ? `Tracked fetches: ${trackedFetches} | /sourcestats for per-source breakdown\n` : ''}Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors` : 'not run yet'}${lastError}
 Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { reply_markup: adminMenuKeyboard() });
   }
 
@@ -579,7 +596,7 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
     return reply(message.chat.id, '📥 Received and processed. Result will appear in /queue or the channel.');
   }
 
-  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/deletesource', '/autopublish', '/scan', '/ailog', '/queue'];
+  const adminCommands = ['/setchannel', '/setusername', '/source', '/addsource', '/sourcelist', '/sourcestats', '/deletesource', '/autopublish', '/scan', '/ailog', '/queue'];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(message.chat.id, '⛔ Access denied — admin only.');
     switch (command) {
@@ -636,6 +653,10 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
           : { id: hashText(url), type: 'rss', url, name, active: true, reviewMode: 'draft_only' };
         state.sources.push(source);
         return reply(message.chat.id, `✅ Source added: ${name}\nPriority: ${source.priority || 50} | ${REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || 'Auto important'}`);
+      }
+      case '/sourcestats': {
+        const sourceStats = state.sourceStats || state.lastScan?.sourceStats || {};
+        return reply(message.chat.id, buildSourceStatsReport(sourceStats, state.sources, Object.values(state.items)));
       }
       case '/sourcelist': {
         if (state.sources.length === 0) return reply(message.chat.id, 'No sources added yet.');

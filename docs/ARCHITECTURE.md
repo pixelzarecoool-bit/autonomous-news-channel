@@ -42,7 +42,7 @@ worker.scheduled → processor.scan({ scheduled: true })
        scheduled runs skip article-image lookup and per-draft admin notifications
        source policy + autopublish + channel set → publishItem (video → photo → text fallback)
        otherwise → status=draft for review
-  5. store last_scan stats and the pending round-robin cursor in settings
+  5. store last_scan stats, the cumulative per-source fetch ledger, and the pending round-robin cursor in settings
 ```
 
 Manual `/scan` uses a smaller priority-aware source batch with a larger per-feed item limit and optional article-image lookup. Scheduled scans fetch every active feed concurrently but cap standard feeds at one item and Telegram mirrors at three items per run, keeping CPU and subrequest use bounded instead of processing the full source history.
@@ -73,6 +73,7 @@ Same `scan`/`processItem` logic in `actions/bot.js`, with JSON state in `state/s
 tgcloud/lib/                  Pure shared modules — no runtime SDK imports, unit tested
   config.js                   Providers, prioritized DEFAULT_SOURCES + policies, DEFAULTS
   sourcePolicy.js             source batches, triage, urgent detection, review/auto-publish rules
+  sourceStats.js              cumulative per-source fetch ledger and admin statistics report
   http.js                     fetch timeouts and bounded media downloads
   rss.js                      RSS/Atom parser, image/video extraction, cleanUrl, itemGuid, hashText
   dedup.js                    canonical URLs, Persian fingerprints, indexed/story dedup, tombstones
@@ -103,7 +104,7 @@ tgcloud/handlers, tasks, schema.js, endpoints   Telegram Serverless edition
 ## Data model
 
 **Cloudflare (D1)** — `cloudflare/schema.sql`:
-- `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `source_preset_version`, `auto_publish`, `last_scan`, `scan_source_cursor`, `market_oil_last` (Brent snapshot for daily change), `scan_lock` (short lease), and `expired:<guid|url-fingerprint>` tombstones used to prevent deleted stories from being ingested again. The versioned source migration updates non-empty legacy lists once and never repopulates an intentionally empty list.
+- `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `source_preset_version`, `auto_publish`, `last_scan` (including `sourceStats`), `scan_source_cursor`, `market_oil_last` (Brent snapshot for daily change), `scan_lock` (short lease), and `expired:<guid|url-fingerprint>` tombstones used to prevent deleted stories from being ingested again. The versioned source migration updates non-empty legacy lists once and never repopulates an intentionally empty list.
 - `items(id INTEGER PK, guid TEXT UNIQUE, data TEXT)` — `data` is the full item JSON (source, title, url, content, post, status, retries, imageUrl, videoUrl, mediaPolicy, photoFileId, videoFileId, urgent, importance, `dedup` fingerprints, `feedPublishedAt`, `ai` provider/model/generatedAt metadata, …). Status flow: `new → draft|published|rejected|failed`; scans delete unapproved items older than three days while retaining published items and permanent GUID/URL tombstones.
 
 **GitHub Actions** — the same shape serialized into `state/state.json`.
@@ -129,7 +130,7 @@ Cron scans only cover RSS sources; Telegram posts arrive via forwarding or (plan
 - **Emoji normalization**: `normalizePost` merges an emoji-only first line into the headline; the prompt caps emojis at 1–3 inline.
 - **Importance = beat + source policy**: the prompt covers Iran, the Middle East, USA/Israel and major world conflicts; each source carries a `profile`, numeric priority, review mode, keyword triage and optional per-scan cap. Short user-reported explosion/attack posts from configured Telegram sources are forced to high importance and auto-publish only when `/autopublish` is on and the source allows it.
 - **Media**: feed extraction supports images and video (`<video>`, media content and video enclosures), plus best-effort `og:image` lookup for manual scans. Downloads have timeouts and a 10 MB cap; publishing falls back video → photo → text, and signed mirror URLs are never logged.
-- **Admin-only Control Room**: non-admin messages and forwards are refused; one-time `/setup` bootstrap before the first admin exists. Callbacks are admin-checked too. `/start` and `/help` provide inline quick actions; `/status` shows priority sources, scan mode and lock remaining time; `/sourcelist` shows policy/media metadata; `/scan` reports the exact batch and triage/dedup counts.
+- **Admin-only Control Room**: non-admin messages and forwards are refused; one-time `/setup` bootstrap before the first admin exists. Callbacks are admin-checked too. `/start` and `/help` provide inline quick actions; `/status` shows priority sources, scan mode, tracked-fetch total and lock remaining time; `/sourcelist` shows policy/media metadata; **`/sourcestats`** reports cumulative per-source fetch outcomes and current queue/published counts; `/scan` reports the exact batch and triage/dedup counts.
 - **Secrets never in code or chat**: bot token and LLM keys live only in platform secrets (Cloudflare / GitHub Actions / BotFather CLI token).
 - **LLM resilience**: providers are tried in order (Groq → Gemini → optional OpenRouter); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL`/`OPENROUTER_MODEL` override defaults. HTTP 429 rate limits don't burn item retries — the item stays `new` and the scan stops early; rate-limited provider attempts and scan items have a one-second gap, and multiple keys can be supplied as comma-separated `GROQ_API_KEYS`, `GEMINI_API_KEYS`, or `OPENROUTER_API_KEYS` secrets for fallback.
 - **Admin error reports**: scans send the admin a plain-language summary (rate limits, feed errors, failed items with `explainError` hints), and forwarded posts get immediate rate-limit/failure feedback, so the origin of a problem is clear.

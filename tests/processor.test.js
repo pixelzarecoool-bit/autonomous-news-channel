@@ -260,3 +260,24 @@ test('multi-paragraph Telegram items lose stale urgent state and use the standar
     globalThis.fetch = originalFetch;
   }
 });
+
+test('scan accumulates per-source fetch statistics across runs', async () => {
+  const sources = [{ id: 'one', type: 'rss', url: 'https://one.test/feed', name: 'One', active: true, priority: 100 }];
+  const store = makeStore(sources);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    text: async () => feed([{ title: 'Repeated story', link: 'https://example.com/repeated', content: 'Repeated body' }]),
+  });
+  try {
+    await scan(store, async () => {}, {}, { scheduled: true });
+    const stats = await scan(store, async () => {}, {}, { scheduled: true });
+    assert.equal(stats.sourceStats.one.fetched, 2);
+    assert.equal(stats.sourceStats.one.inserted, 1);
+    assert.equal(stats.sourceStats.one.duplicates, 1);
+    assert.equal(stats.sourceStats.one.lastScanFetched, 1);
+    assert.equal(stats.sourceStats.one.lastScanDuplicates, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
