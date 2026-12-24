@@ -11,7 +11,7 @@ import { DEFAULT_SOURCES, DEFAULTS, mergeSources, findDefaultSource, reconcileSo
 import { isStaleItem } from '../tgcloud/lib/items.js';
 import { buildAiLog } from '../tgcloud/lib/aiLog.js';
 import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../tgcloud/lib/dedup.js';
-import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItems } from '../tgcloud/lib/sourcePolicy.js';
+import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItemsRoundRobin } from '../tgcloud/lib/sourcePolicy.js';
 import { fetchWithTimeout, readResponseBytes } from '../tgcloud/lib/http.js';
 
 const STATE_PATH = process.env.STATE_PATH || 'state/state.json';
@@ -54,6 +54,7 @@ function defaultState() {
     lastScan: null,
     scanLock: null,
     scanCursor: 0,
+    pendingCursor: 0,
     sourcePresetVersion: SOURCE_PRESET_VERSION,
   };
 }
@@ -325,7 +326,10 @@ async function scanUnlocked(state, options = {}) {
       const res = await fetchWithTimeout(fetch, source.url, {}, DEFAULTS.fetchTimeoutMs);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const xml = await res.text();
-      const feedItems = parseFeed(xml, { limit: scheduled ? DEFAULTS.scheduledFeedItemLimit : DEFAULTS.feedItemLimit });
+      const feedLimit = scheduled
+        ? (source.telegramMirror ? DEFAULTS.telegramFeedItemLimit : DEFAULTS.scheduledFeedItemLimit)
+        : DEFAULTS.feedItemLimit;
+      const feedItems = parseFeed(xml, { limit: feedLimit, sanitizeTelegramMirror: Boolean(source.telegramMirror) });
       stats.fetched += feedItems.length;
       for (const feedItem of feedItems) {
         const candidate = {
@@ -375,11 +379,13 @@ async function scanUnlocked(state, options = {}) {
     }
   }
   const activeSourceIds = new Set(active.map((source) => source.id));
-  const pending = selectPendingItems(
+  const pendingSelection = selectPendingItemsRoundRobin(
     Object.values(state.items).filter((item) => item.status === 'new' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId))),
     state.sources,
-    { limit: scheduled ? DEFAULTS.scheduledPendingPerScan : DEFAULTS.pendingPerScan },
+    { limit: scheduled ? DEFAULTS.scheduledPendingPerScan : DEFAULTS.pendingPerScan, cursor: state.pendingCursor || 0 },
   );
+  state.pendingCursor = pendingSelection.nextCursor;
+  const pending = pendingSelection.items;
   for (let index = 0; index < pending.length; index += 1) {
     const item = pending[index];
     if (index > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));

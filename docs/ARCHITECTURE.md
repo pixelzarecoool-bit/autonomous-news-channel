@@ -32,20 +32,20 @@ Telegram → POST https://<worker-url>/  → worker.fetch
 ```
 worker.scheduled → processor.scan({ scheduled: true })
   0. acquire a short-lived scan lock; bounded stale/inactive cleanup with GUID/URL tombstones
-  1. select 3 priority-aware sources per batch: keep the two highest-priority sources and rotate one additional source so every feed is eventually scanned
+  1. select every active RSS source for the 5-minute cron; fetch feeds concurrently with bounded per-feed items (1 for standard feeds, 3 for Telegram mirrors)
   2. batch exact GUID/URL lookups in D1; load only a bounded recent-item window for fuzzy dedup
   3. apply source triage and urgent-report detection before creating items
-  4. take up to 1 priority-sorted pending item → processItem:
+  4. take up to 1 pending item using priority-aware round-robin across active sources → processItem:
        urgent reports use a one-line Persian prompt and گزارش/شایعه formatting
        regular posts use the LLM router + model fallback
        store ai.provider, ai.model, ai.generatedAt for the admin AI log
        scheduled runs skip article-image lookup and per-draft admin notifications
        source policy + autopublish + channel set → publishItem (video → photo → text fallback)
        otherwise → status=draft for review
-  5. store last_scan stats and the next source cursor in settings
+  5. store last_scan stats and the pending round-robin cursor in settings
 ```
 
-Manual `/scan` uses the same bounded batch mechanism with a slightly larger batch and optional article-image lookup. This keeps both cron and webhook invocations within Cloudflare's CPU/subrequest limits instead of processing the entire source list and item history in one invocation.
+Manual `/scan` uses a smaller priority-aware source batch with a larger per-feed item limit and optional article-image lookup. Scheduled scans fetch every active feed concurrently but cap standard feeds at one item and Telegram mirrors at three items per run, keeping CPU and subrequest use bounded instead of processing the full source history.
 
 ### Cloudflare — scheduled market report (cron `0 8,11,14,17,20 * * *`)
 
@@ -108,7 +108,7 @@ tgcloud/handlers, tasks, schema.js, endpoints   Telegram Serverless edition
 
 **GitHub Actions** — the same shape serialized into `state/state.json`.
 
-**Deduplication**: the storage GUID remains `feed guid` → else `link` → else `sourceId:hash(title)`; forwards use `fwd:hash(origin)`. In addition, `dedup.js` canonicalizes URLs (tracking parameters, HTTP/HTTPS and `www`/Telegram host variants, trailing slashes) and computes normalized title/content fingerprints. Exact URL/GUID matches are permanent; exact or conservative fuzzy story matches use a three-day window. Persian/Arabic character variants are normalized. Cloudflare scans use batched exact-key D1 queries plus a reusable index and a bounded recent-item window instead of repeatedly normalizing the entire history. Deleted items write permanent GUID and canonical URL tombstones, while published items remain available for story matching. Scans are serialized with a short lease to prevent overlapping ingestion.
+**Deduplication**: the storage GUID remains `feed guid` → else `link` → else `sourceId:hash(title)`; forwards use `fwd:hash(origin)`. In addition, `dedup.js` canonicalizes URLs (tracking parameters, HTTP/HTTPS and `www`/Telegram host variants, trailing slashes) and computes normalized title/content fingerprints. Exact URL/GUID matches are permanent; fuzzy story matching is cross-source only, while same-source posts require exact matches within a three-day window. Persian/Arabic character variants are normalized. Cloudflare scans use batched exact-key D1 queries plus a reusable index and a bounded recent-item window instead of repeatedly normalizing the entire history. Deleted items write permanent GUID and canonical URL tombstones, while published items remain available for story matching. Scans are serialized with a short lease to prevent overlapping ingestion.
 
 ## Telegram sources
 

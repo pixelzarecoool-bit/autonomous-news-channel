@@ -78,7 +78,7 @@ test('scan releases its lock after completion', async () => {
   assert.equal(released, 'owner-1');
 });
 
-test('scheduled scan fetches only a bounded source batch', async () => {
+test('scheduled scan fetches every active source with bounded per-feed items', async () => {
   const sources = [
     { id: 'one', type: 'rss', url: 'https://one.test/feed', name: 'One', active: true, priority: 100 },
     { id: 'two', type: 'rss', url: 'https://two.test/feed', name: 'Two', active: true, priority: 80 },
@@ -89,9 +89,10 @@ test('scheduled scan fetches only a bounded source batch', async () => {
   const fetched = [];
   globalThis.fetch = async (url) => {
     fetched.push(url);
+    const index = fetched.length;
     return {
       ok: true,
-      text: async () => feed([{ title: `Story ${fetched.length}`, link: `https://example.com/${fetched.length}`, content: ['alpha', 'beta', 'gamma'][fetched.length - 1] }]),
+      text: async () => feed([{ title: `Story ${index}`, link: `https://example.com/${index}`, content: ['alpha', 'beta', 'gamma'][index - 1] }]),
     };
   };
   try {
@@ -123,6 +124,51 @@ test('scan removes queued items from sources that are no longer configured', asy
     assert.equal(stats.inactiveCleaned, 1);
     assert.equal(store.items.length, 0);
     assert.equal(store.settings.has('expired:old-tabnak-item'), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('pending selection does not let an old low-priority backlog hide a new high-priority item', async () => {
+  const sources = [
+    { id: 'low', type: 'rss', url: 'https://low.test/feed', name: 'Low', active: true, priority: 10 },
+    { id: 'high', type: 'rss', url: 'https://high.test/feed', name: 'High', active: true, priority: 100 },
+  ];
+  const oldLow = {
+    id: 1,
+    guid: 'old-low',
+    sourceId: 'low',
+    title: 'Old low-priority item',
+    content: 'Old body',
+    status: 'new',
+    retries: 0,
+    createdAt: new Date().toISOString(),
+  };
+  const newHigh = {
+    id: 2,
+    guid: 'new-high',
+    sourceId: 'high',
+    title: 'New high-priority item',
+    content: 'New body',
+    status: 'new',
+    retries: 0,
+    createdAt: new Date().toISOString(),
+  };
+  const store = makeStore(sources, [oldLow, newHigh]);
+  store.listNewItems = async () => [oldLow];
+  store.updateItem = async () => {};
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('api.groq.com')) {
+      return { ok: true, json: async () => ({ choices: [{ message: { content: 'IMPORTANCE: high\\nPOST: High priority post' } }] }) };
+    }
+    return { ok: true, text: async () => feed([]) };
+  };
+  try {
+    const stats = await scan(store, async () => {}, { GROQ_API_KEY: 'test-key', GROQ_MODEL: 'test-model' }, { scheduled: true });
+    assert.equal(stats.processed, 1);
+    assert.equal(newHigh.status, 'draft');
+    assert.equal(oldLow.status, 'new');
   } finally {
     globalThis.fetch = originalFetch;
   }

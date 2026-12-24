@@ -143,6 +143,8 @@ export function findDuplicateIndexed(candidate, index, { now = Date.now(), windo
     const titleEqual = candidateEntry.title && entry.title && candidateEntry.title === entry.title;
     const contentEqual = candidateEntry.content && entry.content && candidateEntry.content === entry.content;
     if (contentEqual) return entry.item;
+    const sameSource = candidate?.sourceId && entry.item?.sourceId && String(candidate.sourceId) === String(entry.item.sourceId);
+    if (sameSource) continue;
     const contentScore = similarityNormalized(candidateEntry.content, entry.content);
     if (titleEqual && (!candidateEntry.content || !entry.content || contentScore >= 0.2)) return entry.item;
     const titleScore = similarityNormalized(candidateEntry.title, entry.title);
@@ -170,6 +172,8 @@ export function findDuplicate(candidate, items, { now = Date.now(), windowMs = D
     const titleEqual = candidateTitle && existingTitle && candidateTitle === existingTitle;
     const contentEqual = candidateContent && existingContent && candidateContent === existingContent;
     if (contentEqual) return existing;
+    const sameSource = candidate?.sourceId && existing?.sourceId && String(candidate.sourceId) === String(existing.sourceId);
+    if (sameSource) continue;
     const contentScore = similarity(candidateContent, existingContent);
     if (titleEqual && (!candidateContent || !existingContent || contentScore >= 0.2)) return existing;
     const titleScore = similarity(candidateTitle, existingTitle);

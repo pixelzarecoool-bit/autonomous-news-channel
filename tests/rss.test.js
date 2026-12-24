@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseFeed, stripHtml, decodeEntities, hashText, itemGuid, cleanUrl } from '../tgcloud/lib/rss.js';
+import { parseFeed, stripHtml, decodeEntities, hashText, itemGuid, cleanUrl, sanitizeTelegramMirrorContent } from '../tgcloud/lib/rss.js';
 
 const RSS_SAMPLE = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Test</title>
@@ -93,6 +93,19 @@ test('extracts video URLs from embedded video and enclosure tags', () => {
   const items = parseFeed(xml);
   assert.equal(items[0].videoUrl, 'https://e.test/video.mp4?download=1');
   assert.equal(items[1].videoUrl, 'https://e.test/movie.mp4');
+});
+
+test('Telegram mirror sanitization removes quoted promotions and signatures but preserves news and media', () => {
+  const html = '<div class="rsshub-quote"><blockquote><p>Rainbet casino @rainbetcom +18</p></blockquote></div><p>Actual news</p><a href="https://t.me/wfwitness/1">@wfwitness</a><img src="https://cdn.test/photo.jpg">';
+  const sanitized = sanitizeTelegramMirrorContent(html);
+  assert.ok(!sanitized.includes('Rainbet'));
+  assert.ok(!sanitized.includes('@wfwitness'));
+  assert.equal(stripHtml(sanitized), 'Actual news');
+  const xml = `<rss version="2.0"><channel><item><title>Mirror</title><link>https://t.me/wfwitness/1</link><description><![CDATA[${html}]]></description></item></channel></rss>`;
+  const item = parseFeed(xml, { sanitizeTelegramMirror: true })[0];
+  assert.ok(!item.content.includes('Rainbet'));
+  assert.ok(item.content.includes('Actual news'));
+  assert.equal(item.image, 'https://cdn.test/photo.jpg');
 });
 
 test('cleanUrl strips tracking parameters', () => {

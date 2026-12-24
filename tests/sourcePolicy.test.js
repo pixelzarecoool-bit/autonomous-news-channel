@@ -4,6 +4,7 @@ import { DEFAULTS, DEFAULT_SOURCES, reconcileSources, SOURCE_PRESET_VERSION } fr
 import {
   classifyUrgentReport,
   selectPendingItems,
+  selectPendingItemsRoundRobin,
   selectSourceBatch,
   shouldAutoPublish,
   triageItem,
@@ -42,10 +43,11 @@ test('source migration adds presets and retires old Iranian feeds without touchi
   assert.equal(SOURCE_PRESET_VERSION, 2);
 });
 
-test('scheduled scan defaults stay within lightweight batch limits', () => {
+test('scheduled scan defaults cover all sources with bounded per-feed items', () => {
   assert.equal(DEFAULTS.scanCron, '*/5 * * * *');
-  assert.equal(DEFAULTS.scheduledSourcesPerScan, 3);
-  assert.equal(DEFAULTS.scheduledFeedItemLimit, 3);
+  assert.equal(DEFAULTS.scheduledSourcesPerScan, null);
+  assert.equal(DEFAULTS.scheduledFeedItemLimit, 1);
+  assert.equal(DEFAULTS.telegramFeedItemLimit, 3);
   assert.equal(DEFAULTS.scheduledPendingPerScan, 1);
 });
 
@@ -102,6 +104,40 @@ test('source batches advance the rotating cursor instead of starving other feeds
   assert.deepEqual(second.sources.map((source) => source.id), ['high', 'other']);
   assert.deepEqual(third.sources.map((source) => source.id), ['high', 'low']);
   assert.notEqual(first.nextCursor, second.nextCursor);
+});
+
+test('a null source limit selects every active source for scheduled scans', () => {
+  const sources = [
+    { id: 'low', priority: 10 },
+    { id: 'high', priority: 100 },
+    { id: 'mid', priority: 50 },
+  ];
+  const batch = selectSourceBatch(sources, { limit: null });
+  assert.deepEqual(batch.sources.map((source) => source.id), ['high', 'mid', 'low']);
+  assert.equal(batch.nextCursor, 0);
+});
+
+test('pending round-robin rotation prevents one source backlog from starving others', () => {
+  const sources = [{ id: 'high', priority: 100 }, { id: 'low', priority: 10 }];
+  const items = [
+    { id: 1, sourceId: 'high' },
+    { id: 2, sourceId: 'high' },
+    { id: 3, sourceId: 'low' },
+  ];
+  const first = selectPendingItemsRoundRobin(items, sources, { limit: 1, cursor: 0 });
+  first.items[0].status = 'draft';
+  const second = selectPendingItemsRoundRobin(items, sources, { limit: 1, cursor: first.nextCursor });
+  second.items[0].status = 'draft';
+  const third = selectPendingItemsRoundRobin(items, sources, { limit: 1, cursor: second.nextCursor });
+  assert.deepEqual([first.items[0].id, second.items[0].id, third.items[0].id], [1, 3, 2]);
+});
+
+test('pending rotation prioritizes urgent reports within a source', () => {
+  const selection = selectPendingItemsRoundRobin([
+    { id: 1, sourceId: 'high', status: 'new' },
+    { id: 2, sourceId: 'high', status: 'new', urgent: { type: 'report' } },
+  ], [{ id: 'high', priority: 100 }], { limit: 1, cursor: 0 });
+  assert.equal(selection.items[0].id, 2);
 });
 
 test('source reconciliation merges duplicate preset URLs and refreshes stale policies', () => {

@@ -6,7 +6,7 @@ import { explainError } from '../../tgcloud/lib/errors.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
 import { isStaleItem } from '../../tgcloud/lib/items.js';
 import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../../tgcloud/lib/dedup.js';
-import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItems } from '../../tgcloud/lib/sourcePolicy.js';
+import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItemsRoundRobin } from '../../tgcloud/lib/sourcePolicy.js';
 import { fetchWithTimeout } from '../../tgcloud/lib/http.js';
 import { publishItem } from './publisher.js';
 import { resolveChannelUsername } from './channel.js';
@@ -182,13 +182,16 @@ export async function cleanupStaleItems(store, now = Date.now(), limit = 100) {
 }
 
 async function collectCandidates(sources, { scheduled, stats }) {
-  const collected = [];
-  for (const source of sources) {
+  const batches = await Promise.all(sources.map(async (source) => {
+    const collected = [];
     try {
       const res = await fetchWithTimeout(fetch, source.url, {}, DEFAULTS.fetchTimeoutMs);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const xml = await res.text();
-      const feedItems = parseFeed(xml, { limit: scheduled ? DEFAULTS.scheduledFeedItemLimit : DEFAULTS.feedItemLimit });
+      const feedLimit = scheduled
+        ? (source.telegramMirror ? DEFAULTS.telegramFeedItemLimit : DEFAULTS.scheduledFeedItemLimit)
+        : DEFAULTS.feedItemLimit;
+      const feedItems = parseFeed(xml, { limit: feedLimit, sanitizeTelegramMirror: Boolean(source.telegramMirror) });
       stats.fetched += feedItems.length;
       for (const feedItem of feedItems) {
         const candidate = {
@@ -221,8 +224,9 @@ async function collectCandidates(sources, { scheduled, stats }) {
       stats.errors.push(`${source.name || source.url}: ${e.message}`);
       console.error('feed fetch failed', { source: source.name || source.url, error: e.message });
     }
-  }
-  return collected;
+    return collected;
+  }));
+  return batches.flat();
 }
 
 async function createDedupContext(store, collected, { scheduled = false } = {}) {
@@ -234,7 +238,7 @@ async function createDedupContext(store, collected, { scheduled = false } = {}) 
   let expiredKeys;
   if (typeof store.findItemsByKeys === 'function' && typeof store.listRecentItems === 'function') {
     exactItems = await store.findItemsByKeys({ guids, urls });
-    recentItems = await store.listRecentItems(scheduled ? 100 : DEFAULTS.recentDedupLimit);
+    recentItems = await store.listRecentItems(scheduled ? 50 : DEFAULTS.recentDedupLimit);
     expiredKeys = new Set(await store.getExpiredKeys(keys));
   } else {
     const allItems = await store.listItems();
@@ -313,14 +317,18 @@ async function scanUnlocked(store, tg, env, options = {}) {
     }
   }
   const activeSourceIds = new Set(active.map((source) => source.id));
-  const pendingItems = typeof store.listNewItems === 'function'
-    ? await store.listNewItems(scheduled ? 50 : 100)
-    : (await store.listItems()).filter((item) => item.status === 'new');
-  const pending = selectPendingItems(
+  const pendingLimit = scheduled ? DEFAULTS.scheduledPendingPerScan : DEFAULTS.pendingPerScan;
+  const pendingItems = typeof store.listPrioritizedNewItems === 'function'
+    ? await store.listPrioritizedNewItems(allSources, pendingLimit)
+    : await store.listItems();
+  const pendingCursor = await store.getSetting('pending_source_cursor', 0);
+  const pendingSelection = selectPendingItemsRoundRobin(
     pendingItems.filter((item) => item.status === 'new' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId))),
     allSources,
-    { limit: scheduled ? DEFAULTS.scheduledPendingPerScan : DEFAULTS.pendingPerScan },
+    { limit: pendingLimit, cursor: pendingCursor },
   );
+  await store.setSetting('pending_source_cursor', pendingSelection.nextCursor);
+  const pending = pendingSelection.items;
   for (let index = 0; index < pending.length; index += 1) {
     const item = pending[index];
     if (index > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));

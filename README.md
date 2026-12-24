@@ -11,7 +11,7 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 
 ## What it does
 
-- Processes lightweight RSS source batches every 5 min (cron) and ingests forwarded posts on demand; canonical URL and story-level deduplication prevents repeat ingestion, while unapproved items older than **3 days** are removed with permanent GUID/URL tombstones
+- Checks every active RSS source every 5 min (cron) with bounded per-feed items and fair pending-item rotation; ingests forwarded posts on demand. Canonical URL and story-level deduplication prevents repeat ingestion, while unapproved items older than **3 days** are removed with permanent GUID/URL tombstones
 - Deleting a source also removes its queued items and prevents old drafts from being published; published history is preserved
 - AI rewrites each story in fluent Persian and rates **importance** against the Iran Line beat
 - **Auto-publishes** high-importance beat-matching news; everything else goes to **`/queue`** with approve/reject buttons
@@ -35,7 +35,7 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 1. Create a free Cloudflare account → **D1** database → run `cloudflare/schema.sql`
 2. **Workers → Create → Handler Editor** → paste `cloudflare/worker.bundle.js` → Deploy
 3. **Settings → Variables** → D1 binding `DB` + secrets: `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY`, `WEBHOOK_SETUP_KEY`, plus market keys `ARZDIGITAL_API_KEY` (free) and optionally `OILPRICEAPI_KEY` (free); optional LLM fallback: `OPENROUTER_API_KEY`
-4. **Triggers** → crons `*/5 * * * *` (lightweight news batches) and `0 8,11,14,17,20 * * *` (market reports, Tehran 11:30–23:30)
+4. **Triggers** → crons `*/5 * * * *` (all-source news scans) and `0 8,11,14,17,20 * * *` (market reports, Tehran 11:30–23:30)
 5. Open `https://<worker-url>/register?key=<WEBHOOK_SETUP_KEY>` once (sets webhook + command menu)
 6. In Telegram: `/setup` → forward a channel post → `/autopublish on` → `/scan`
 

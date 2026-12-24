@@ -104,8 +104,8 @@ function shouldAutoPublish({ item, source = null, autoPublish, channelId }) {
 }
 function selectSourceBatch(sources, { cursor = 0, limit = 3 } = {}) {
   const sorted = [...Array.isArray(sources) ? sources : []].map((source) => normalizeSourcePolicy(source)).sort((a, b) => b.priority - a.priority || String(a.id).localeCompare(String(b.id)));
+  if (limit === null || limit === Infinity || limit >= sorted.length) return { sources: sorted, nextCursor: 0 };
   if (limit <= 0) return { sources: [], nextCursor: 0 };
-  if (sorted.length <= limit) return { sources: sorted, nextCursor: 0 };
   const primaryCount = limit <= 1 ? 0 : Math.min(2, limit - 1);
   const primary = sorted.slice(0, primaryCount);
   const rotating = sorted.slice(primaryCount);
@@ -117,23 +117,44 @@ function selectSourceBatch(sources, { cursor = 0, limit = 3 } = {}) {
   }
   return { sources: batch, nextCursor: rotating.length === 0 ? 0 : (start + rotatingCount) % rotating.length };
 }
-function selectPendingItems(items, sources, { limit = 5 } = {}) {
-  const sourceMap = new Map((Array.isArray(sources) ? sources : []).map((source) => [source.id, normalizeSourcePolicy(source)]));
-  const counts = /* @__PURE__ */ new Map();
-  const selected = [];
-  const sorted = [...Array.isArray(items) ? items : []].sort((a, b) => {
-    const priorityDifference = (sourceMap.get(b.sourceId)?.priority || 0) - (sourceMap.get(a.sourceId)?.priority || 0);
-    return priorityDifference || (a.id || 0) - (b.id || 0);
-  });
-  for (const item of sorted) {
-    if (selected.length >= limit) break;
-    const maximum = sourceMap.get(item.sourceId)?.maxPerScan;
-    const count = counts.get(item.sourceId) || 0;
-    if (maximum !== null && maximum !== void 0 && count >= maximum) continue;
-    selected.push(item);
-    counts.set(item.sourceId, count + 1);
+function selectPendingItemsRoundRobin(items, sources, { limit = 5, cursor = 0 } = {}) {
+  const sourceList = [...Array.isArray(sources) ? sources : []].filter((source) => source && source.active !== false).map((source) => normalizeSourcePolicy(source)).sort((a, b) => b.priority - a.priority || String(a.id).localeCompare(String(b.id)));
+  const sourceMap = new Map(sourceList.map((source) => [source.id, source]));
+  const groups = /* @__PURE__ */ new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || item.sourceId === void 0 || item.sourceId === null) continue;
+    if (item.status && item.status !== "new") continue;
+    if (!groups.has(item.sourceId)) groups.set(item.sourceId, []);
+    groups.get(item.sourceId).push(item);
   }
-  return selected;
+  const sourceIds = sourceList.map((source) => source.id);
+  for (const sourceId of groups.keys()) {
+    if (!sourceIds.includes(sourceId)) sourceIds.push(sourceId);
+  }
+  for (const group of groups.values()) {
+    group.sort((a, b) => Boolean(b.urgent) - Boolean(a.urgent) || (a.id || 0) - (b.id || 0));
+  }
+  const total = sourceIds.length;
+  const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
+  if (total === 0 || safeLimit === 0) return { items: [], nextCursor: 0 };
+  const start = Number.isInteger(cursor) ? Math.abs(cursor) % total : 0;
+  const selected = [];
+  const counts = /* @__PURE__ */ new Map();
+  let lastSelectedOffset = -1;
+  for (let pass = 0; pass < 2 && selected.length < safeLimit; pass += 1) {
+    for (let offset = 0; offset < total && selected.length < safeLimit; offset += 1) {
+      const sourceId = sourceIds[(start + offset) % total];
+      const group = groups.get(sourceId) || [];
+      const maximum = sourceMap.get(sourceId)?.maxPerScan;
+      const count = counts.get(sourceId) || 0;
+      if (group.length === 0 || maximum !== null && maximum !== void 0 && count >= maximum) continue;
+      selected.push(group.shift());
+      counts.set(sourceId, count + 1);
+      lastSelectedOffset = offset;
+    }
+  }
+  const nextCursor = selected.length > 0 ? (start + lastSelectedOffset + 1) % total : (start + 1) % total;
+  return { items: selected, nextCursor };
 }
 
 // tgcloud/lib/config.js
@@ -361,9 +382,10 @@ var DEFAULTS = {
   pendingPerScan: 5,
   scheduledPendingPerScan: 1,
   sourcesPerScan: 3,
-  scheduledSourcesPerScan: 3,
+  scheduledSourcesPerScan: null,
   feedItemLimit: 10,
-  scheduledFeedItemLimit: 3,
+  scheduledFeedItemLimit: 1,
+  telegramFeedItemLimit: 3,
   scanCron: "*/5 * * * *",
   fetchTimeoutMs: 8e3,
   mediaMaxBytes: 10 * 1024 * 1024,
@@ -461,8 +483,32 @@ function createStore(env) {
     const { results } = await DB.prepare("SELECT id, data FROM items WHERE json_extract(data, '$.status') = 'new' ORDER BY id ASC LIMIT ?").bind(limit).all();
     return results.map(rowToItem);
   }
+  async function listPrioritizedNewItems(sources, limit = 100) {
+    const activeSources = (Array.isArray(sources) ? sources : []).filter((source) => source && source.id !== void 0 && source.active !== false);
+    const sourceIds = activeSources.map((source) => String(source.id));
+    const params = [];
+    const sourceClauses = [`json_extract(data, '$.sourceId') = 'forward'`];
+    if (sourceIds.length > 0) {
+      sourceClauses.push(`json_extract(data, '$.sourceId') IN (${sourceIds.map(() => "?").join(",")})`);
+      params.push(...sourceIds);
+    }
+    const perSourceLimit = Math.max(1, Math.floor(Number(limit) || 100));
+    const { results } = await DB.prepare(`
+      WITH ranked AS (
+        SELECT id, data, ROW_NUMBER() OVER (
+          PARTITION BY json_extract(data, '$.sourceId')
+          ORDER BY id ASC
+        ) AS source_position
+        FROM items
+        WHERE json_extract(data, '$.status') = 'new'
+          AND (${sourceClauses.join(" OR ")})
+      )
+      SELECT id, data FROM ranked WHERE source_position <= ?
+    `).bind(...params, perSourceLimit).all();
+    return results.map(rowToItem);
+  }
   async function listUnapprovedItems(limit = 200) {
-    const { results } = await DB.prepare("SELECT id, data FROM items WHERE json_extract(data, '$.status') IN ('new', 'draft', 'failed', 'rejected') ORDER BY id DESC LIMIT ?").bind(limit).all();
+    const { results } = await DB.prepare("SELECT id, data FROM items WHERE json_extract(data, '$.status') IN ('new', 'draft', 'failed', 'rejected') ORDER BY id ASC LIMIT ?").bind(limit).all();
     return results.map(rowToItem);
   }
   async function listStaleItems(cutoff, limit = 100) {
@@ -485,7 +531,6 @@ function createStore(env) {
   async function createItem(item) {
     const result = await DB.prepare("INSERT INTO items (guid, data) VALUES (?, ?)").bind(item.guid, JSON.stringify(item)).run();
     item.id = result.meta.last_row_id;
-    await updateItem(item);
     return item;
   }
   async function updateItem(item) {
@@ -508,7 +553,7 @@ function createStore(env) {
   async function releaseScanLock(owner) {
     await DB.prepare("DELETE FROM settings WHERE key = 'scan_lock' AND json_extract(value, '$.owner') = ?").bind(owner).run();
   }
-  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getExpiredKeys, findItemsByKeys, listRecentItems, listNewItems, listUnapprovedItems, listStaleItems, getScanLock, getItemById, createItem, updateItem, deleteItem, acquireScanLock, releaseScanLock };
+  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getExpiredKeys, findItemsByKeys, listRecentItems, listNewItems, listPrioritizedNewItems, listUnapprovedItems, listStaleItems, getScanLock, getItemById, createItem, updateItem, deleteItem, acquireScanLock, releaseScanLock };
 }
 
 // tgcloud/lib/http.js
@@ -653,7 +698,10 @@ function cleanUrl(url) {
     return url;
   }
 }
-function parseItem(block, isAtom) {
+function sanitizeTelegramMirrorContent(html) {
+  return String(html || "").replace(/<div\b[^>]*class=["'][^"']*rsshub-quote[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, " ").replace(/<blockquote\b[^>]*>[\s\S]*?<\/blockquote>/gi, " ").replace(/<a\b[^>]*>\s*@[A-Za-z0-9_]+\s*<\/a>/gi, " ").replace(/\s+@[A-Za-z0-9_]+\s*$/g, "");
+}
+function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
   const title = stripHtml(tag(block, "title"));
   let link = "";
   if (isAtom) {
@@ -663,6 +711,7 @@ function parseItem(block, isAtom) {
     if (!link && block.includes("<link")) link = firstAttr(block, "link", "href");
   }
   const rawContent = tag(block, "content:encoded") || tag(block, "content") || tag(block, "description") || tag(block, "summary");
+  const contentHtml = sanitizeTelegramMirror ? sanitizeTelegramMirrorContent(rawContent) : rawContent;
   const image = extractImage(block, rawContent);
   const videoUrl = extractVideo(block, rawContent);
   const guid = tag(block, "guid") || tag(block, "id");
@@ -674,17 +723,17 @@ function parseItem(block, isAtom) {
     published,
     image,
     videoUrl,
-    content: stripHtml(rawContent).slice(0, 3e3)
+    content: stripHtml(contentHtml).slice(0, 3e3)
   };
 }
-function parseFeed(xml, { limit = 20 } = {}) {
+function parseFeed(xml, { limit = 20, sanitizeTelegramMirror = false } = {}) {
   if (typeof xml !== "string" || !xml.trim()) return [];
   const isAtom = /<feed\b/i.test(xml) && /<entry\b/i.test(xml);
   const blockRe = isAtom ? /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi : /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   const items = [];
   let m;
   while ((m = blockRe.exec(xml)) !== null) {
-    items.push(parseItem(m[1], isAtom));
+    items.push(parseItem(m[1], isAtom, sanitizeTelegramMirror));
     if (items.length >= limit) break;
   }
   return items.filter((it) => it.title || it.link);
@@ -1143,6 +1192,8 @@ function findDuplicateIndexed(candidate, index, { now = Date.now(), windowMs = D
     const titleEqual = candidateEntry.title && entry.title && candidateEntry.title === entry.title;
     const contentEqual = candidateEntry.content && entry.content && candidateEntry.content === entry.content;
     if (contentEqual) return entry.item;
+    const sameSource = candidate?.sourceId && entry.item?.sourceId && String(candidate.sourceId) === String(entry.item.sourceId);
+    if (sameSource) continue;
     const contentScore = similarityNormalized(candidateEntry.content, entry.content);
     if (titleEqual && (!candidateEntry.content || !entry.content || contentScore >= 0.2)) return entry.item;
     const titleScore = similarityNormalized(candidateEntry.title, entry.title);
@@ -1169,6 +1220,8 @@ function findDuplicate(candidate, items, { now = Date.now(), windowMs = DEFAULT_
     const titleEqual = candidateTitle && existingTitle && candidateTitle === existingTitle;
     const contentEqual = candidateContent && existingContent && candidateContent === existingContent;
     if (contentEqual) return existing;
+    const sameSource = candidate?.sourceId && existing?.sourceId && String(candidate.sourceId) === String(existing.sourceId);
+    if (sameSource) continue;
     const contentScore = similarity(candidateContent, existingContent);
     if (titleEqual && (!candidateContent || !existingContent || contentScore >= 0.2)) return existing;
     const titleScore = similarity(candidateTitle, existingTitle);
@@ -1362,13 +1415,14 @@ async function cleanupStaleItems(store, now = Date.now(), limit = 100) {
   return cleaned;
 }
 async function collectCandidates(sources, { scheduled, stats }) {
-  const collected = [];
-  for (const source of sources) {
+  const batches = await Promise.all(sources.map(async (source) => {
+    const collected = [];
     try {
       const res = await fetchWithTimeout(fetch, source.url, {}, DEFAULTS.fetchTimeoutMs);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const xml = await res.text();
-      const feedItems = parseFeed(xml, { limit: scheduled ? DEFAULTS.scheduledFeedItemLimit : DEFAULTS.feedItemLimit });
+      const feedLimit = scheduled ? source.telegramMirror ? DEFAULTS.telegramFeedItemLimit : DEFAULTS.scheduledFeedItemLimit : DEFAULTS.feedItemLimit;
+      const feedItems = parseFeed(xml, { limit: feedLimit, sanitizeTelegramMirror: Boolean(source.telegramMirror) });
       stats.fetched += feedItems.length;
       for (const feedItem of feedItems) {
         const candidate = {
@@ -1401,8 +1455,9 @@ async function collectCandidates(sources, { scheduled, stats }) {
       stats.errors.push(`${source.name || source.url}: ${e.message}`);
       console.error("feed fetch failed", { source: source.name || source.url, error: e.message });
     }
-  }
-  return collected;
+    return collected;
+  }));
+  return batches.flat();
 }
 async function createDedupContext(store, collected, { scheduled = false } = {}) {
   const keys = collected.flatMap(({ candidate }) => permanentDedupKeys(candidate));
@@ -1413,7 +1468,7 @@ async function createDedupContext(store, collected, { scheduled = false } = {}) 
   let expiredKeys;
   if (typeof store.findItemsByKeys === "function" && typeof store.listRecentItems === "function") {
     exactItems = await store.findItemsByKeys({ guids, urls });
-    recentItems = await store.listRecentItems(scheduled ? 100 : DEFAULTS.recentDedupLimit);
+    recentItems = await store.listRecentItems(scheduled ? 50 : DEFAULTS.recentDedupLimit);
     expiredKeys = new Set(await store.getExpiredKeys(keys));
   } else {
     const allItems = await store.listItems();
@@ -1491,12 +1546,16 @@ async function scanUnlocked(store, tg, env, options = {}) {
     }
   }
   const activeSourceIds = new Set(active.map((source) => source.id));
-  const pendingItems = typeof store.listNewItems === "function" ? await store.listNewItems(scheduled ? 50 : 100) : (await store.listItems()).filter((item) => item.status === "new");
-  const pending = selectPendingItems(
+  const pendingLimit = scheduled ? DEFAULTS.scheduledPendingPerScan : DEFAULTS.pendingPerScan;
+  const pendingItems = typeof store.listPrioritizedNewItems === "function" ? await store.listPrioritizedNewItems(allSources, pendingLimit) : await store.listItems();
+  const pendingCursor = await store.getSetting("pending_source_cursor", 0);
+  const pendingSelection = selectPendingItemsRoundRobin(
     pendingItems.filter((item) => item.status === "new" && (item.sourceId === "forward" || activeSourceIds.has(item.sourceId))),
     allSources,
-    { limit: scheduled ? DEFAULTS.scheduledPendingPerScan : DEFAULTS.pendingPerScan }
+    { limit: pendingLimit, cursor: pendingCursor }
   );
+  await store.setSetting("pending_source_cursor", pendingSelection.nextCursor);
+  const pending = pendingSelection.items;
   for (let index2 = 0; index2 < pending.length; index2 += 1) {
     const item = pending[index2];
     if (index2 > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
