@@ -91,15 +91,15 @@ test('scheduled scan fetches only a bounded source batch', async () => {
     fetched.push(url);
     return {
       ok: true,
-      text: async () => feed([{ title: `Story ${fetched.length}`, link: `https://example.com/${fetched.length}`, content: fetched.length === 1 ? 'alpha' : 'beta' }]),
+      text: async () => feed([{ title: `Story ${fetched.length}`, link: `https://example.com/${fetched.length}`, content: ['alpha', 'beta', 'gamma'][fetched.length - 1] }]),
     };
   };
   try {
     const stats = await scan(store, async () => {}, {}, { scheduled: true });
     assert.equal(stats.mode, 'scheduled');
-    assert.equal(fetched.length, 2);
-    assert.equal(stats.sources.length, 2);
-    assert.equal(stats.inserted, 2);
+    assert.equal(fetched.length, 3);
+    assert.equal(stats.sources.length, 3);
+    assert.equal(stats.inserted, 3);
   } finally {
     globalThis.fetch = originalFetch;
   }

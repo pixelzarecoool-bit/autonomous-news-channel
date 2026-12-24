@@ -7,7 +7,7 @@ import { explainError } from '../tgcloud/lib/errors.js';
 import { buildPostText, approvalKeyboard, adminMenuKeyboard, normalizeUrgentPost } from '../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
-import { DEFAULT_SOURCES, DEFAULTS, mergeSources, findDefaultSource, reconcileSources, SOURCE_PRESET_VERSION } from '../tgcloud/lib/config.js';
+import { DEFAULT_SOURCES, DEFAULTS, mergeSources, findDefaultSource, reconcileSources, applySourcePreset, SOURCE_PRESET_VERSION } from '../tgcloud/lib/config.js';
 import { isStaleItem } from '../tgcloud/lib/items.js';
 import { buildAiLog } from '../tgcloud/lib/aiLog.js';
 import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../tgcloud/lib/dedup.js';
@@ -469,13 +469,14 @@ async function handleMessage(state, message) {
     const last = state.lastScan;
     const lockSeconds = state.scanLock?.expiresAt ? Math.max(0, Math.ceil((state.scanLock.expiresAt - Date.now()) / 1000)) : null;
     const topSources = [...state.sources].sort((a, b) => (b.priority || 50) - (a.priority || 50)).slice(0, 3).map((source) => `${source.name} (P${source.priority || 50})`).join(', ');
+    const lastError = last?.errors?.[0] ? `\nLast error: ${String(last.errors[0]).slice(0, 180)}` : '';
     return reply(message.chat.id, `📊 Iran Line Control Room
 
 Destination: ${state.channelId ?? '❌ not set'} | Auto-publish: ${state.autoPublish ? '✅ on' : '⏸ off'}
 Sources: ${state.sources.length} (${state.sources.filter((source) => source.active !== false).length} active)
 Top priority: ${topSources || 'none'}
 New: ${counts.new || 0} | Drafts: ${counts.draft || 0} | Published: ${counts.published || 0}
-Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors` : 'not run yet'}
+Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors` : 'not run yet'}${lastError}
 Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { reply_markup: adminMenuKeyboard() });
   }
 
@@ -578,9 +579,12 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
         const preset = findDefaultSource(url);
         const existing = state.sources.find((source) => source.url === url || (preset && source.id === preset.id));
         if (existing) {
-          if (existing.active === false) {
-            existing.active = true;
-            return reply(message.chat.id, `✅ Source re-enabled: ${existing.name}`);
+          const wasActive = existing.active !== false;
+          const updated = preset ? applySourcePreset(existing, preset) : { ...existing };
+          updated.active = true;
+          if (!wasActive || JSON.stringify(updated) !== JSON.stringify(existing)) {
+            state.sources[state.sources.indexOf(existing)] = updated;
+            return reply(message.chat.id, `${wasActive ? '✅ Source policy updated' : '✅ Source re-enabled'}: ${updated.name}`);
           }
           return reply(message.chat.id, 'This source was already added.');
         }

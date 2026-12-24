@@ -2,7 +2,7 @@ import { hashText } from '../../tgcloud/lib/rss.js';
 import { classifyForward } from '../../tgcloud/lib/forward.js';
 import { explainError } from '../../tgcloud/lib/errors.js';
 import { approvalKeyboard, adminMenuKeyboard } from '../../tgcloud/lib/format.js';
-import { findDefaultSource } from '../../tgcloud/lib/config.js';
+import { applySourcePreset, findDefaultSource } from '../../tgcloud/lib/config.js';
 import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
 import { processItem, purgeSourceItems, scan } from './processor.js';
@@ -101,13 +101,14 @@ export async function handleMessage(store, tg, env, message) {
       .slice(0, 3)
       .map((source) => `${source.name} (P${source.priority || 50})`)
       .join(', ');
+    const lastError = last?.errors?.[0] ? `\nLast error: ${String(last.errors[0]).slice(0, 180)}` : '';
     return reply(tg, message.chat.id, `📊 Iran Line Control Room
 
 Destination: ${channelId ?? '❌ not set'} | Auto-publish: ${autoPublish ? '✅ on' : '⏸ off'}
 Sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
 Top priority: ${topSources || 'none'}
 New: ${count('new')} | Drafts: ${count('draft')} | Published: ${count('published')}
-Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors${last.sources?.length ? ` | ${last.sources.join(', ')}` : ''}` : 'not run yet'}
+Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors${last.sources?.length ? ` | ${last.sources.join(', ')}` : ''}` : 'not run yet'}${lastError}
 Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { reply_markup: adminMenuKeyboard() });
   }
 
@@ -201,10 +202,13 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
         const preset = findDefaultSource(url);
         const existing = sources.find((source) => source.url === url || (preset && source.id === preset.id));
         if (existing) {
-          if (existing.active === false) {
-            existing.active = true;
+          const wasActive = existing.active !== false;
+          const updated = preset ? applySourcePreset(existing, preset) : { ...existing };
+          updated.active = true;
+          if (!wasActive || JSON.stringify(updated) !== JSON.stringify(existing)) {
+            sources[sources.indexOf(existing)] = updated;
             await store.setSources(sources);
-            return reply(tg, message.chat.id, `✅ Source re-enabled: ${existing.name}`);
+            return reply(tg, message.chat.id, `${wasActive ? '✅ Source policy updated' : '✅ Source re-enabled'}: ${updated.name}`);
           }
           return reply(tg, message.chat.id, 'This source was already added.');
         }

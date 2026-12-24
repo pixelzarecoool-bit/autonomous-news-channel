@@ -77,16 +77,18 @@ export function selectSourceBatch(sources, { cursor = 0, limit = 3 } = {}) {
   const sorted = [...(Array.isArray(sources) ? sources : [])]
     .map((source) => normalizeSourcePolicy(source))
     .sort((a, b) => b.priority - a.priority || String(a.id).localeCompare(String(b.id)));
+  if (limit <= 0) return { sources: [], nextCursor: 0 };
   if (sorted.length <= limit) return { sources: sorted, nextCursor: 0 };
-  const primaryCount = Math.min(2, limit);
+  const primaryCount = limit <= 1 ? 0 : Math.min(2, limit - 1);
   const primary = sorted.slice(0, primaryCount);
   const rotating = sorted.slice(primaryCount);
+  const rotatingCount = limit - primary.length;
   const batch = [...primary];
-  const start = Number.isInteger(cursor) ? Math.abs(cursor) % rotating.length : 0;
-  for (let index = 0; index < limit - primary.length; index += 1) {
+  const start = Number.isInteger(cursor) && rotating.length > 0 ? Math.abs(cursor) % rotating.length : 0;
+  for (let index = 0; index < rotatingCount; index += 1) {
     batch.push(rotating[(start + index) % rotating.length]);
   }
-  return { sources: batch, nextCursor: (start + limit - primary.length) % rotating.length };
+  return { sources: batch, nextCursor: rotating.length === 0 ? 0 : (start + rotatingCount) % rotating.length };
 }
 
 export function selectPendingItems(items, sources, { limit = 5 } = {}) {
