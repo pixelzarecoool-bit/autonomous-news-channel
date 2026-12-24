@@ -13,6 +13,7 @@ const COMMANDS = [
   { command: 'source', description: 'Show/hide source label (on|off)' },
   { command: 'addsource', description: 'Add RSS source' },
   { command: 'sourcelist', description: 'List sources' },
+  { command: 'sourcestats', description: 'Per-source fetch and queue statistics' },
   { command: 'deletesource', description: 'Delete source' },
   { command: 'autopublish', description: 'Auto-publish important news (on|off)' },
   { command: 'scan', description: 'Process next source batch' },

@@ -44,7 +44,12 @@ export function classifyUrgentReport(item, source = {}) {
   const policy = normalizeSourcePolicy(source);
   if (!policy.urgentReports) return null;
   const raw = itemText(item);
-  if (!raw || raw.split(/\r?\n/).filter((line) => line.trim()).length > 2) return null;
+  const hasLineCount = Number.isInteger(item?.contentLineCount);
+  const lineCount = hasLineCount
+    ? item.contentLineCount
+    : String(raw || '').split(/\r?\n/).filter((line) => line.trim()).length;
+  const missingMirrorLineCount = policy.telegramMirror && !hasLineCount && !/\r?\n/.test(String(raw || ''));
+  if (!raw || lineCount > 1 || missingMirrorLineCount) return null;
   const text = compactText(raw);
   if (!text || text.length > 700 || !URGENT_EVENT_RE.test(text)) return null;
   return { type: RUMOR_RE.test(text) ? 'rumor' : 'report' };

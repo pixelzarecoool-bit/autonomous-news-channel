@@ -48,7 +48,7 @@ test('scheduled scan defaults cover all sources with bounded per-feed items', ()
   assert.equal(DEFAULTS.scheduledSourcesPerScan, null);
   assert.equal(DEFAULTS.scheduledFeedItemLimit, 1);
   assert.equal(DEFAULTS.telegramFeedItemLimit, 3);
-  assert.equal(DEFAULTS.scheduledPendingPerScan, 1);
+  assert.equal(DEFAULTS.scheduledPendingPerScan, 3);
 });
 
 test('urgent classifier catches short Persian incident reports without a report keyword', () => {
@@ -57,6 +57,18 @@ test('urgent classifier catches short Persian incident reports without a report 
   assert.deepEqual(classifyUrgentReport({ content: 'شایعه انفجار در جزیره؛ حاکی از حمله است' }, telegramSource), { type: 'rumor' });
   assert.equal(classifyUrgentReport({ content: 'یک خبر عادی درباره فناوری' }, telegramSource), null);
   assert.equal(classifyUrgentReport({ content: 'انفجار\n' + 'متن طولانی\n'.repeat(20) }, telegramSource), null);
+});
+
+test('multi-paragraph Telegram posts are not forced into urgent one-line format', () => {
+  const item = { content: 'انفجار و حمله در شهر؛ details in another paragraph', contentLineCount: 4 };
+  assert.equal(classifyUrgentReport(item, telegramSource), null);
+  assert.deepEqual(classifyUrgentReport({ ...item, contentLineCount: 1 }, telegramSource), { type: 'report' });
+});
+
+test('legacy mirror items without line metadata do not become false urgent reports', () => {
+  const source = { ...telegramSource, telegramMirror: true };
+  assert.equal(classifyUrgentReport({ content: 'انفجار و حمله در شهر' }, source), null);
+  assert.deepEqual(classifyUrgentReport({ content: 'انفجار و حمله در شهر', contentLineCount: 1 }, source), { type: 'report' });
 });
 
 test('source triage filters unrelated high-volume posts but preserves urgent reports', () => {

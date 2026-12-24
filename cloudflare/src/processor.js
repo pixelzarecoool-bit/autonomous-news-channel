@@ -7,6 +7,7 @@ import { DEFAULTS } from '../../tgcloud/lib/config.js';
 import { isStaleItem } from '../../tgcloud/lib/items.js';
 import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../../tgcloud/lib/dedup.js';
 import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItemsRoundRobin } from '../../tgcloud/lib/sourcePolicy.js';
+import { ensureSourceScanStat, finalizeSourceStats } from '../../tgcloud/lib/sourceStats.js';
 import { fetchWithTimeout } from '../../tgcloud/lib/http.js';
 import { publishItem } from './publisher.js';
 import { resolveChannelUsername } from './channel.js';
@@ -105,7 +106,8 @@ export async function processItem(store, tg, env, item, options = {}) {
     await store.updateItem(item);
     return 'discarded';
   }
-  if (triage.urgent && !item.urgent) item.urgent = triage.urgent;
+  if (triage.urgent) item.urgent = triage.urgent;
+  else if (item.sourceId !== 'forward') delete item.urgent;
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
@@ -181,9 +183,10 @@ export async function cleanupStaleItems(store, now = Date.now(), limit = 100) {
   return cleaned;
 }
 
-async function collectCandidates(sources, { scheduled, stats }) {
+async function collectCandidates(sources, { scheduled, stats, currentSourceStats }) {
   const batches = await Promise.all(sources.map(async (source) => {
     const collected = [];
+    const sourceStat = ensureSourceScanStat(currentSourceStats, source.id);
     try {
       const res = await fetchWithTimeout(fetch, source.url, {}, DEFAULTS.fetchTimeoutMs);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -193,6 +196,7 @@ async function collectCandidates(sources, { scheduled, stats }) {
         : DEFAULTS.feedItemLimit;
       const feedItems = parseFeed(xml, { limit: feedLimit, sanitizeTelegramMirror: Boolean(source.telegramMirror) });
       stats.fetched += feedItems.length;
+      sourceStat.fetched += feedItems.length;
       for (const feedItem of feedItems) {
         const candidate = {
           guid: itemGuid(feedItem, source.id),
@@ -207,6 +211,7 @@ async function collectCandidates(sources, { scheduled, stats }) {
           videoUrl: feedItem.videoUrl || null,
           mediaPolicy: source.mediaPolicy || 'auto',
           feedPublishedAt: feedItem.published || null,
+          contentLineCount: feedItem.contentLineCount ?? 0,
           status: 'new',
           retries: 0,
           createdAt: new Date().toISOString(),
@@ -221,6 +226,8 @@ async function collectCandidates(sources, { scheduled, stats }) {
         collected.push({ candidate, triage });
       }
     } catch (e) {
+      sourceStat.errors += 1;
+      sourceStat.error = e.message;
       stats.errors.push(`${source.name || source.url}: ${e.message}`);
       console.error('feed fetch failed', { source: source.name || source.url, error: e.message });
     }
@@ -254,6 +261,9 @@ async function createDedupContext(store, collected, { scheduled = false } = {}) 
 async function scanUnlocked(store, tg, env, options = {}) {
   const scheduled = Boolean(options.scheduled);
   const now = Date.now();
+  const previousScan = await store.getSetting('last_scan', null);
+  const previousSourceStats = previousScan?.sourceStats || {};
+  const currentSourceStats = {};
   const cleaned = await cleanupStaleItems(store, now, scheduled ? 25 : 100);
   const allSources = await store.getSources();
   const knownSourceIds = new Set(allSources.filter((source) => source.active !== false).map((source) => source.id));
@@ -289,16 +299,19 @@ async function scanUnlocked(store, tg, env, options = {}) {
   if (active.length > 0) await store.setSetting('scan_source_cursor', selection.nextCursor);
   stats.sources = selection.sources.map((source) => source.id);
   stats.nextCursor = selection.nextCursor;
-  const collected = await collectCandidates(selection.sources, { scheduled, stats });
+  const collected = await collectCandidates(selection.sources, { scheduled, stats, currentSourceStats });
   const { index, expiredKeys } = await createDedupContext(store, collected, { scheduled });
   for (const { candidate, triage } of collected) {
+    const sourceStat = ensureSourceScanStat(currentSourceStats, candidate.sourceId);
     const permanentKeys = permanentDedupKeys(candidate);
     if (permanentKeys.some((key) => expiredKeys.has(key))) {
+      sourceStat.duplicates += 1;
       stats.duplicates += 1;
       continue;
     }
     const duplicate = findDuplicate(candidate, null, { now, index });
     if (duplicate) {
+      sourceStat.duplicates += 1;
       stats.duplicates += 1;
       for (const key of permanentKeys) {
         expiredKeys.add(key);
@@ -309,9 +322,13 @@ async function scanUnlocked(store, tg, env, options = {}) {
     try {
       const created = await store.createItem(candidate);
       addDedupItem(index, created);
+      sourceStat.inserted += 1;
       stats.inserted += 1;
       if (triage.skip || candidate.status === 'rejected') stats.triageSkipped += 1;
     } catch (e) {
+      sourceStat.duplicates += 1;
+      sourceStat.errors += 1;
+      sourceStat.error = e.message;
       stats.duplicates += 1;
       stats.errors.push(`${candidate.sourceName || candidate.sourceId}: ${e.message}`);
     }
@@ -331,7 +348,7 @@ async function scanUnlocked(store, tg, env, options = {}) {
   const pending = pendingSelection.items;
   for (let index = 0; index < pending.length; index += 1) {
     const item = pending[index];
-    if (index > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
+    if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
     const result = await processItem(store, tg, env, item, { scheduled, sources: allSources });
     if (result === 'rate_limited') {
       stats.rateLimited = true;
@@ -352,6 +369,7 @@ async function scanUnlocked(store, tg, env, options = {}) {
   for (const item of pending) {
     if (item.status === 'failed') notices.push(`❌ Item #${item.id}: ${item.error} — ${explainError(item.error)}`);
   }
+  stats.sourceStats = finalizeSourceStats(previousSourceStats, currentSourceStats, selection.sources, stats.time);
   await store.setSetting('last_scan', stats);
   if (!scheduled && notices.length > 0) {
     await notifyAdmins(store, tg, `📊 Scan batch — ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates\n\n${notices.join('\n')}`);

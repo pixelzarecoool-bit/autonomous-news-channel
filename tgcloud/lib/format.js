@@ -78,6 +78,9 @@ export function adminMenuKeyboard() {
         { text: '🤖 AI log', callback_data: 'menu:ailog' },
         { text: '💰 Market report', callback_data: 'menu:market' },
       ],
+      [
+        { text: '📊 Source stats', callback_data: 'menu:sourceStats' },
+      ],
     ],
   };
 }

@@ -108,6 +108,14 @@ test('Telegram mirror sanitization removes quoted promotions and signatures but 
   assert.equal(item.image, 'https://cdn.test/photo.jpg');
 });
 
+test('RSS parsing preserves paragraph count for Telegram urgent classification', () => {
+  const xml = `<rss version="2.0"><channel><item><title>Incident</title><link>https://t.me/example/1</link><description><![CDATA[<p>First paragraph about an attack.</p><p>Second paragraph with more detail.</p>]]></description></item></channel></rss>`;
+  const item = parseFeed(xml, { sanitizeTelegramMirror: true })[0];
+  assert.equal(item.contentLineCount, 2);
+  assert.ok(item.content.includes('First paragraph'));
+  assert.ok(item.content.includes('Second paragraph'));
+});
+
 test('cleanUrl strips tracking parameters', () => {
   assert.equal(cleanUrl('https://www.bbc.com/persian/articles/abc?at_medium=RSS&at_campaign=rss'), 'https://www.bbc.com/persian/articles/abc');
   assert.equal(cleanUrl('https://x.test/a?utm_source=x&id=5'), 'https://x.test/a?id=5');

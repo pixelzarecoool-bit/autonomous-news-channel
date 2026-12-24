@@ -77,7 +77,10 @@ function classifyUrgentReport(item, source = {}) {
   const policy = normalizeSourcePolicy(source);
   if (!policy.urgentReports) return null;
   const raw = itemText(item);
-  if (!raw || raw.split(/\r?\n/).filter((line) => line.trim()).length > 2) return null;
+  const hasLineCount = Number.isInteger(item?.contentLineCount);
+  const lineCount = hasLineCount ? item.contentLineCount : String(raw || "").split(/\r?\n/).filter((line) => line.trim()).length;
+  const missingMirrorLineCount = policy.telegramMirror && !hasLineCount && !/\r?\n/.test(String(raw || ""));
+  if (!raw || lineCount > 1 || missingMirrorLineCount) return null;
   const text = compactText(raw);
   if (!text || text.length > 700 || !URGENT_EVENT_RE.test(text)) return null;
   return { type: RUMOR_RE.test(text) ? "rumor" : "report" };
@@ -380,7 +383,7 @@ var DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,
   pendingPerScan: 5,
-  scheduledPendingPerScan: 1,
+  scheduledPendingPerScan: 3,
   sourcesPerScan: 3,
   scheduledSourcesPerScan: null,
   feedItemLimit: 10,
@@ -634,6 +637,13 @@ function stripHtml(html) {
     html.replace(/<\?(xml|php)[\s\S]*?\?>/g, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ")
   ).replace(/\s+/g, " ").trim();
 }
+function stripHtmlLines(html) {
+  if (!html) return "";
+  const decoded = decodeEntities(String(html));
+  return decodeEntities(
+    decoded.replace(/<\?(xml|php)[\s\S]*?\?>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(?:p|div|blockquote|li|h[1-6]|tr)>/gi, "\n").replace(/<[^>]+>/g, " ")
+  ).replace(/[\t\r\f\v ]+/g, " ").replace(/ *\n+ */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
 function tag(block, name) {
   const m = block.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, "i"));
   if (!m) return "";
@@ -699,7 +709,7 @@ function cleanUrl(url) {
   }
 }
 function sanitizeTelegramMirrorContent(html) {
-  return String(html || "").replace(/<div\b[^>]*class=["'][^"']*rsshub-quote[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, " ").replace(/<blockquote\b[^>]*>[\s\S]*?<\/blockquote>/gi, " ").replace(/<a\b[^>]*>\s*@[A-Za-z0-9_]+\s*<\/a>/gi, " ").replace(/\s+@[A-Za-z0-9_]+\s*$/g, "");
+  return String(html || "").replace(/<div\b[^>]*class=["'][^"']*rsshub-quote[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, " ").replace(/<blockquote\b[^>]*>[\s\S]*?<\/blockquote>/gi, " ").replace(/@\s*<a\b[^>]*>\s*[A-Za-z0-9_]+\s*<\/a>/gi, " ").replace(/<a\b[^>]*>\s*@[A-Za-z0-9_]+\s*<\/a>/gi, " ").replace(/\s+@[A-Za-z0-9_]+\s*$/g, "");
 }
 function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
   const title = stripHtml(tag(block, "title"));
@@ -712,6 +722,8 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
   }
   const rawContent = tag(block, "content:encoded") || tag(block, "content") || tag(block, "description") || tag(block, "summary");
   const contentHtml = sanitizeTelegramMirror ? sanitizeTelegramMirrorContent(rawContent) : rawContent;
+  const contentWithLines = stripHtmlLines(contentHtml);
+  const contentLineCount = contentWithLines ? contentWithLines.split("\n").filter((line) => line.trim()).length : 0;
   const image = extractImage(block, rawContent);
   const videoUrl = extractVideo(block, rawContent);
   const guid = tag(block, "guid") || tag(block, "id");
@@ -723,7 +735,8 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
     published,
     image,
     videoUrl,
-    content: stripHtml(contentHtml).slice(0, 3e3)
+    content: stripHtml(contentHtml).slice(0, 3e3),
+    contentLineCount
   };
 }
 function parseFeed(xml, { limit = 20, sanitizeTelegramMirror = false } = {}) {
@@ -879,6 +892,9 @@ function adminMenuKeyboard() {
       [
         { text: "\u{1F916} AI log", callback_data: "menu:ailog" },
         { text: "\u{1F4B0} Market report", callback_data: "menu:market" }
+      ],
+      [
+        { text: "\u{1F4CA} Source stats", callback_data: "menu:sourceStats" }
       ]
     ]
   };
@@ -926,6 +942,16 @@ async function sendVideo(env, chatId, bytes, caption) {
   if (!data.ok) throw new Error(`sendVideo: ${data.description}`);
   return data.result;
 }
+async function sendMediaUrl(env, method, chatId, url, caption, field) {
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: String(chatId), [field]: url, caption: caption.slice(0, 1e3), parse_mode: "HTML" })
+  }, TELEGRAM_TIMEOUT_MS);
+  const data = await res.json();
+  if (!data.ok) throw new Error(`${method}: ${data.description}`);
+  return data.result;
+}
 async function publishItem(env, tg, channelId, item, channelUsername, includeSource = true) {
   const text = buildPostText({
     post: item.post,
@@ -937,21 +963,44 @@ async function publishItem(env, tg, channelId, item, channelUsername, includeSou
   });
   const mediaAllowed = !["text_only", "none"].includes(item.mediaPolicy);
   if (mediaAllowed && (item.videoFileId || item.videoUrl)) {
+    if (item.videoUrl) {
+      try {
+        const result = await sendMediaUrl(env, "sendVideo", channelId, item.videoUrl, text, "video");
+        item.publishedMedia = "video";
+        return result;
+      } catch (e) {
+        console.warn("video URL publish failed, trying download", { error: e.message });
+      }
+    }
     try {
       const bytes = item.videoFileId ? await telegramFileBytes(env, item.videoFileId) : await fetchBytes(item.videoUrl);
-      return await sendVideo(env, channelId, bytes, text);
+      const result = await sendVideo(env, channelId, bytes, text);
+      item.publishedMedia = "video";
+      return result;
     } catch (e) {
       console.warn("video publish failed, falling back to other media", { error: e.message });
     }
   }
   if (mediaAllowed && (item.photoFileId || item.imageUrl)) {
+    if (item.imageUrl) {
+      try {
+        const result = await sendMediaUrl(env, "sendPhoto", channelId, item.imageUrl, text, "photo");
+        item.publishedMedia = "photo";
+        return result;
+      } catch (e) {
+        console.warn("photo URL publish failed, trying download", { error: e.message });
+      }
+    }
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
-      return await sendPhoto(env, channelId, bytes, text);
+      const result = await sendPhoto(env, channelId, bytes, text);
+      item.publishedMedia = "photo";
+      return result;
     } catch (e) {
       console.warn("photo publish failed, falling back to text only", { error: e.message });
     }
   }
+  item.publishedMedia = "text";
   return tg("sendMessage", { chat_id: channelId, text });
 }
 
@@ -1231,6 +1280,88 @@ function findDuplicate(candidate, items, { now = Date.now(), windowMs = DEFAULT_
   return null;
 }
 
+// tgcloud/lib/sourceStats.js
+function ensureSourceScanStat(stats, sourceId) {
+  if (!stats[sourceId]) {
+    stats[sourceId] = { fetched: 0, inserted: 0, duplicates: 0, errors: 0, error: null };
+  }
+  return stats[sourceId];
+}
+function finalizeSourceStats(previous, current, sources, time) {
+  const finalized = Object.fromEntries(
+    Object.entries(previous && typeof previous === "object" ? previous : {}).map(([id, stat]) => [id, { ...stat }])
+  );
+  for (const source of Array.isArray(sources) ? sources : []) {
+    const prior = finalized[source.id] || {};
+    const scan2 = current[source.id] || {};
+    finalized[source.id] = {
+      ...prior,
+      name: source.name || prior.name || source.id,
+      fetched: (prior.fetched || 0) + (scan2.fetched || 0),
+      inserted: (prior.inserted || 0) + (scan2.inserted || 0),
+      duplicates: (prior.duplicates || 0) + (scan2.duplicates || 0),
+      errors: (prior.errors || 0) + (scan2.errors || 0),
+      lastScanAt: time,
+      lastScanFetched: scan2.fetched || 0,
+      lastScanInserted: scan2.inserted || 0,
+      lastScanDuplicates: scan2.duplicates || 0,
+      lastError: scan2.error || null
+    };
+  }
+  return finalized;
+}
+function totalSourceFetches(stats) {
+  return Object.values(stats && typeof stats === "object" ? stats : {}).reduce((total, stat) => total + (Number(stat?.fetched) || 0), 0);
+}
+function tehranTime(value) {
+  const parsed = Date.parse(value || "");
+  if (!Number.isFinite(parsed)) return "unknown";
+  return `${new Date(parsed + 3.5 * 60 * 60 * 1e3).toISOString().slice(0, 16).replace("T", " ")} Tehran`;
+}
+function compactError(value) {
+  return String(value || "").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+function buildSourceStatsReport(sourceStats, sources, items) {
+  const stats = sourceStats && typeof sourceStats === "object" ? sourceStats : {};
+  const sourceList = Array.isArray(sources) ? sources : [];
+  const sourceMap = new Map(sourceList.map((source) => [source.id, source]));
+  const ids = /* @__PURE__ */ new Set([...sourceMap.keys(), ...Object.keys(stats)]);
+  const queue = /* @__PURE__ */ new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item?.sourceId) continue;
+    ids.add(item.sourceId);
+    if (!queue.has(item.sourceId)) queue.set(item.sourceId, { new: 0, draft: 0, published: 0, rejected: 0, failed: 0 });
+    const counts = queue.get(item.sourceId);
+    if (Object.prototype.hasOwnProperty.call(counts, item.status)) counts[item.status] += 1;
+  }
+  const rows = [...ids].map((id) => {
+    const source = sourceMap.get(id);
+    const stat = stats[id] || {};
+    return {
+      id,
+      name: source?.name || stat.name || (id === "forward" ? "Forwarded posts" : id),
+      active: source ? source.active !== false : id === "forward",
+      priority: source?.priority || (id === "forward" ? 100 : 0),
+      ...stat,
+      queue: queue.get(id) || { new: 0, draft: 0, published: 0, rejected: 0, failed: 0 }
+    };
+  }).sort((a, b) => b.priority - a.priority || a.name.localeCompare(b.name));
+  const lines = [
+    "\u{1F4CA} Source fetch statistics",
+    `Total fetched: ${totalSourceFetches(stats)} | Tracked sources: ${rows.length}`,
+    ""
+  ];
+  if (rows.length === 0) lines.push("No sources tracked yet. Run /scan or wait for the next cron.");
+  for (const row of rows) {
+    lines.push(`${row.active ? "\u2705" : "\u26D4"} ${row.name} (${row.id}) | Fetched ${row.fetched || 0} | New ${row.inserted || 0} | Dup ${row.duplicates || 0} | Err ${row.errors || 0}`);
+    const last = row.lastScanAt ? `Last: ${row.lastScanFetched || 0} fetched / ${row.lastScanInserted || 0} new at ${tehranTime(row.lastScanAt)}` : "Last: no scan yet";
+    lines.push(`   Queue: ${row.queue.new} new | ${row.queue.draft} draft | ${row.queue.published} published | ${last}${row.lastError ? ` | Error: ${compactError(row.lastError)}` : ""}`);
+  }
+  const text = lines.join("\n").trim();
+  if (text.length <= 3900) return text;
+  return `${text.slice(0, 3899)}\u2026`;
+}
+
 // cloudflare/src/channel.js
 async function fetchUsername(tg, chatId) {
   try {
@@ -1340,7 +1471,8 @@ async function processItem(store, tg, env, item, options = {}) {
     await store.updateItem(item);
     return "discarded";
   }
-  if (triage.urgent && !item.urgent) item.urgent = triage.urgent;
+  if (triage.urgent) item.urgent = triage.urgent;
+  else if (item.sourceId !== "forward") delete item.urgent;
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log("no LLM keys configured, leaving item new", { itemId: item.id });
@@ -1414,9 +1546,10 @@ async function cleanupStaleItems(store, now = Date.now(), limit = 100) {
   }
   return cleaned;
 }
-async function collectCandidates(sources, { scheduled, stats }) {
+async function collectCandidates(sources, { scheduled, stats, currentSourceStats }) {
   const batches = await Promise.all(sources.map(async (source) => {
     const collected = [];
+    const sourceStat = ensureSourceScanStat(currentSourceStats, source.id);
     try {
       const res = await fetchWithTimeout(fetch, source.url, {}, DEFAULTS.fetchTimeoutMs);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1424,6 +1557,7 @@ async function collectCandidates(sources, { scheduled, stats }) {
       const feedLimit = scheduled ? source.telegramMirror ? DEFAULTS.telegramFeedItemLimit : DEFAULTS.scheduledFeedItemLimit : DEFAULTS.feedItemLimit;
       const feedItems = parseFeed(xml, { limit: feedLimit, sanitizeTelegramMirror: Boolean(source.telegramMirror) });
       stats.fetched += feedItems.length;
+      sourceStat.fetched += feedItems.length;
       for (const feedItem of feedItems) {
         const candidate = {
           guid: itemGuid(feedItem, source.id),
@@ -1438,6 +1572,7 @@ async function collectCandidates(sources, { scheduled, stats }) {
           videoUrl: feedItem.videoUrl || null,
           mediaPolicy: source.mediaPolicy || "auto",
           feedPublishedAt: feedItem.published || null,
+          contentLineCount: feedItem.contentLineCount ?? 0,
           status: "new",
           retries: 0,
           createdAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -1452,6 +1587,8 @@ async function collectCandidates(sources, { scheduled, stats }) {
         collected.push({ candidate, triage });
       }
     } catch (e) {
+      sourceStat.errors += 1;
+      sourceStat.error = e.message;
       stats.errors.push(`${source.name || source.url}: ${e.message}`);
       console.error("feed fetch failed", { source: source.name || source.url, error: e.message });
     }
@@ -1483,6 +1620,9 @@ async function createDedupContext(store, collected, { scheduled = false } = {}) 
 async function scanUnlocked(store, tg, env, options = {}) {
   const scheduled = Boolean(options.scheduled);
   const now = Date.now();
+  const previousScan = await store.getSetting("last_scan", null);
+  const previousSourceStats = previousScan?.sourceStats || {};
+  const currentSourceStats = {};
   const cleaned = await cleanupStaleItems(store, now, scheduled ? 25 : 100);
   const allSources = await store.getSources();
   const knownSourceIds = new Set(allSources.filter((source) => source.active !== false).map((source) => source.id));
@@ -1518,16 +1658,19 @@ async function scanUnlocked(store, tg, env, options = {}) {
   if (active.length > 0) await store.setSetting("scan_source_cursor", selection.nextCursor);
   stats.sources = selection.sources.map((source) => source.id);
   stats.nextCursor = selection.nextCursor;
-  const collected = await collectCandidates(selection.sources, { scheduled, stats });
+  const collected = await collectCandidates(selection.sources, { scheduled, stats, currentSourceStats });
   const { index, expiredKeys } = await createDedupContext(store, collected, { scheduled });
   for (const { candidate, triage } of collected) {
+    const sourceStat = ensureSourceScanStat(currentSourceStats, candidate.sourceId);
     const permanentKeys = permanentDedupKeys(candidate);
     if (permanentKeys.some((key) => expiredKeys.has(key))) {
+      sourceStat.duplicates += 1;
       stats.duplicates += 1;
       continue;
     }
     const duplicate = findDuplicate(candidate, null, { now, index });
     if (duplicate) {
+      sourceStat.duplicates += 1;
       stats.duplicates += 1;
       for (const key of permanentKeys) {
         expiredKeys.add(key);
@@ -1538,9 +1681,13 @@ async function scanUnlocked(store, tg, env, options = {}) {
     try {
       const created = await store.createItem(candidate);
       addDedupItem(index, created);
+      sourceStat.inserted += 1;
       stats.inserted += 1;
       if (triage.skip || candidate.status === "rejected") stats.triageSkipped += 1;
     } catch (e) {
+      sourceStat.duplicates += 1;
+      sourceStat.errors += 1;
+      sourceStat.error = e.message;
       stats.duplicates += 1;
       stats.errors.push(`${candidate.sourceName || candidate.sourceId}: ${e.message}`);
     }
@@ -1558,7 +1705,7 @@ async function scanUnlocked(store, tg, env, options = {}) {
   const pending = pendingSelection.items;
   for (let index2 = 0; index2 < pending.length; index2 += 1) {
     const item = pending[index2];
-    if (index2 > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
+    if (index2 > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
     const result = await processItem(store, tg, env, item, { scheduled, sources: allSources });
     if (result === "rate_limited") {
       stats.rateLimited = true;
@@ -1579,6 +1726,7 @@ async function scanUnlocked(store, tg, env, options = {}) {
   for (const item of pending) {
     if (item.status === "failed") notices.push(`\u274C Item #${item.id}: ${item.error} \u2014 ${explainError(item.error)}`);
   }
+  stats.sourceStats = finalizeSourceStats(previousSourceStats, currentSourceStats, selection.sources, stats.time);
   await store.setSetting("last_scan", stats);
   if (!scheduled && notices.length > 0) {
     await notifyAdmins(store, tg, `\u{1F4CA} Scan batch \u2014 ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates
@@ -1761,11 +1909,12 @@ function sourceText(item) {
   return cleanName === cleanId ? cleanId : `${cleanName} (${cleanId})`;
 }
 function mediaLabel(item) {
+  if (["video", "photo", "text"].includes(item.publishedMedia)) return item.publishedMedia;
   if (item.videoFileId || item.raw?.videoFileId) return "video";
   if (item.photoFileId || item.imageUrl || item.raw?.photoFileId || item.raw?.imageUrl) return "photo";
   return "none";
 }
-function tehranTime(value) {
+function tehranTime2(value) {
   const parsed = Date.parse(value || "");
   if (!Number.isFinite(parsed)) return "unknown";
   return `${new Date(parsed + 3.5 * 60 * 60 * 1e3).toISOString().slice(0, 16).replace("T", " ")} Tehran`;
@@ -1783,8 +1932,8 @@ function formatEntry(item, index) {
     `   Original: ${cleanText(item.title || "(untitled)", 100)}`
   ];
   if (item.url) lines.push(`   Link: ${cleanText(item.url, 120)}`);
-  lines.push(`   Time: ${tehranTime(item.ai.generatedAt || item.createdAt)} | Importance: ${item.importance || "unknown"} | Retries: ${item.retries || 0}`);
-  if (item.status === "published" && item.publishedAt) lines.push(`   Published: ${tehranTime(item.publishedAt)}`);
+  lines.push(`   Time: ${tehranTime2(item.ai.generatedAt || item.createdAt)} | Importance: ${item.importance || "unknown"} | Retries: ${item.retries || 0}`);
+  if (item.status === "published" && item.publishedAt) lines.push(`   Published: ${tehranTime2(item.publishedAt)}`);
   lines.push(`   Media: ${mediaLabel(item)}`);
   return lines.join("\n");
 }
@@ -1849,6 +1998,7 @@ Use the buttons below or these admin commands:
 /source <on|off> \u2014 show/hide source label in posts
 /addsource <rss_url> [name] \u2014 add RSS source
 /sourcelist \u2014 list sources
+/sourcestats \u2014 per-source fetch and queue statistics
 /deletesource <id> \u2014 delete source
 /autopublish <on|off> \u2014 auto-publish important news
 /scan \u2014 process the next lightweight source batch
@@ -1863,6 +2013,7 @@ var MENU_COMMANDS = {
   queue: "/queue",
   status: "/status",
   sources: "/sourcelist",
+  sourceStats: "/sourcestats",
   ailog: "/ailog",
   market: "/market"
 };
@@ -1919,13 +2070,16 @@ Next: forward a post from your channel to set it, then /autopublish on`);
     const topSources = [...sources].sort((a, b) => (b.priority || 50) - (a.priority || 50)).slice(0, 3).map((source) => `${source.name} (P${source.priority || 50})`).join(", ");
     const lastError = last?.errors?.[0] ? `
 Last error: ${String(last.errors[0]).slice(0, 180)}` : "";
+    const hasSourceStats = Boolean(last?.sourceStats && Object.keys(last.sourceStats).length > 0);
+    const trackedFetches = totalSourceFetches(last?.sourceStats || {});
     return reply(tg, message.chat.id, `\u{1F4CA} Iran Line Control Room
 
 Destination: ${channelId ?? "\u274C not set"} | Auto-publish: ${autoPublish ? "\u2705 on" : "\u23F8 off"}
 Sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
 Top priority: ${topSources || "none"}
 New: ${count("new")} | Drafts: ${count("draft")} | Published: ${count("published")}
-Last scan: ${last ? `${last.time} | ${last.mode || "manual"} | ${last.inserted} new | ${last.errors?.length || 0} errors${last.sources?.length ? ` | ${last.sources.join(", ")}` : ""}` : "not run yet"}${lastError}
+${hasSourceStats ? `Tracked fetches: ${trackedFetches} | /sourcestats for per-source breakdown
+` : ""}Last scan: ${last ? `${last.time} | ${last.mode || "manual"} | ${last.inserted} new | ${last.errors?.length || 0} errors${last.sources?.length ? ` | ${last.sources.join(", ")}` : ""}` : "not run yet"}${lastError}
 Scan lock: ${lockSeconds === null ? "none" : `${lockSeconds}s remaining`}`, { reply_markup: adminMenuKeyboard() });
   }
   const origin = message.forward_origin;
@@ -1979,7 +2133,7 @@ ${explainError(item.error)}`);
     }
     return reply(tg, message.chat.id, "\u{1F4E5} Received and processed. Result will appear in /queue or the channel.");
   }
-  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/deletesource", "/autopublish", "/scan", "/market", "/ailog", "/queue"];
+  const adminCommands = ["/setchannel", "/setusername", "/source", "/addsource", "/sourcelist", "/sourcestats", "/deletesource", "/autopublish", "/scan", "/market", "/ailog", "/queue"];
   if (adminCommands.includes(command)) {
     if (!admin) return reply(tg, message.chat.id, "\u26D4 Access denied \u2014 admin only.");
     switch (command) {
@@ -2036,6 +2190,14 @@ Usage: /source <on|off>`);
         await store.setSources(sources);
         return reply(tg, message.chat.id, `\u2705 Source added: ${name}
 Priority: ${source.priority || 50} | ${REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || "Auto important"}`);
+      }
+      case "/sourcestats": {
+        const [sources, last, items] = await Promise.all([
+          store.getSources(),
+          store.getSetting("last_scan", null),
+          store.listItems()
+        ]);
+        return reply(tg, message.chat.id, buildSourceStatsReport(last?.sourceStats || {}, sources, items));
       }
       case "/sourcelist": {
         const sources = await store.getSources();
@@ -2170,6 +2332,7 @@ var COMMANDS = [
   { command: "source", description: "Show/hide source label (on|off)" },
   { command: "addsource", description: "Add RSS source" },
   { command: "sourcelist", description: "List sources" },
+  { command: "sourcestats", description: "Per-source fetch and queue statistics" },
   { command: "deletesource", description: "Delete source" },
   { command: "autopublish", description: "Auto-publish important news (on|off)" },
   { command: "scan", description: "Process next source batch" },
