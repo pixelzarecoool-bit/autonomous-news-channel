@@ -21,7 +21,7 @@ The mirrors below returned HTTP 200 and parsed as RSS. They expose the original 
 
 These are third-party, polling mirrors, not official Telegram feeds. Availability, freshness, terms of use, signed-media URL expiry, and long-term reliability are not guaranteed.
 
-**Media findings:** sampled mirror items contained images and original Telegram links. Some items also contained escaped `<video src>` references to third-party signed CDN URLs. The parser now extracts `videoUrl` from embedded video, media-content, and video-enclosure tags, and publishing tries video before photo/text. Signed URLs can expire and RSS does not provide Telegram file IDs, so media is best-effort and must fall back cleanly. Native photo/video file IDs remain available through forwarded posts.
+**Media findings:** sampled mirror items contained images and original Telegram links. Some items also contained escaped `<video src>` references to third-party signed CDN URLs. The parser now extracts `videoUrl` from embedded video, media-content, and video-enclosure tags, and publishing tries video before photo/text. Remote media URLs are sent through Telegram directly when supported, with bounded download fallback; `/ailog` records the media type that actually published. Signed URLs can expire and RSS does not provide Telegram file IDs, so media is best-effort and must fall back cleanly. Native photo/video file IDs remain available through forwarded posts.
 
 ## Official feeds tested
 

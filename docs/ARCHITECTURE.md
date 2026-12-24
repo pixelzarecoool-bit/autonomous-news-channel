@@ -35,8 +35,8 @@ worker.scheduled → processor.scan({ scheduled: true })
   1. select every active RSS source for the 5-minute cron; fetch feeds concurrently with bounded per-feed items (1 for standard feeds, 3 for Telegram mirrors)
   2. batch exact GUID/URL lookups in D1; load only a bounded recent-item window for fuzzy dedup
   3. apply source triage and urgent-report detection before creating items
-  4. take up to 1 pending item using priority-aware round-robin across active sources → processItem:
-       urgent reports use a one-line Persian prompt and گزارش/شایعه formatting
+  4. take up to 3 pending items using priority-aware round-robin across active sources, with a one-second gap between model calls → processItem:
+       only genuinely one-line original incident reports use the urgent Persian prompt and گزارش/شایعه formatting; multi-paragraph Telegram posts use the standard headline + brief-paragraph format
        regular posts use the LLM router + model fallback
        store ai.provider, ai.model, ai.generatedAt for the admin AI log
        scheduled runs skip article-image lookup and per-draft admin notifications

@@ -198,6 +198,17 @@ async function sendVideo(chatId, bytes, caption) {
   return data.result;
 }
 
+async function sendMediaUrl(method, chatId, url, caption, field) {
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: String(chatId), [field]: url, caption: caption.slice(0, 1000), parse_mode: 'HTML' }),
+  }, 20000);
+  const data = await res.json();
+  if (!data.ok) throw new Error(`${method}: ${data.description}`);
+  return data.result;
+}
+
 async function publishItem(state, item) {
   if (!state.channelUsername && state.channelId) {
     try {
@@ -210,21 +221,44 @@ async function publishItem(state, item) {
   const text = buildPostText({ post: item.post, title: item.title, sourceLabel: item.sourceLabel || item.sourceName, channelUsername: state.channelUsername, includeSource: state.showSource !== false, signatureBlankLine: !item.urgent });
   const mediaAllowed = !['text_only', 'none'].includes(item.mediaPolicy);
   if (mediaAllowed && (item.videoFileId || item.videoUrl)) {
+    if (item.videoUrl) {
+      try {
+        const result = await sendMediaUrl('sendVideo', state.channelId, item.videoUrl, text, 'video');
+        item.publishedMedia = 'video';
+        return result;
+      } catch (e) {
+        console.warn('video URL publish failed, trying download', { error: e.message });
+      }
+    }
     try {
       const bytes = item.videoFileId ? await telegramFileBytes(item.videoFileId) : await fetchBytes(item.videoUrl);
-      return await sendVideo(state.channelId, bytes, text);
+      const result = await sendVideo(state.channelId, bytes, text);
+      item.publishedMedia = 'video';
+      return result;
     } catch (e) {
       console.warn('video publish failed, falling back to other media', { error: e.message });
     }
   }
   if (mediaAllowed && (item.photoFileId || item.imageUrl)) {
+    if (item.imageUrl) {
+      try {
+        const result = await sendMediaUrl('sendPhoto', state.channelId, item.imageUrl, text, 'photo');
+        item.publishedMedia = 'photo';
+        return result;
+      } catch (e) {
+        console.warn('photo URL publish failed, trying download', { error: e.message });
+      }
+    }
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(item.photoFileId) : await fetchBytes(item.imageUrl);
-      return await sendPhoto(state.channelId, bytes, text);
+      const result = await sendPhoto(state.channelId, bytes, text);
+      item.publishedMedia = 'photo';
+      return result;
     } catch (e) {
       console.warn('photo publish failed, falling back to text only', { error: e.message });
     }
   }
+  item.publishedMedia = 'text';
   return tg('sendMessage', { chat_id: state.channelId, text });
 }
 
@@ -242,7 +276,8 @@ async function processItem(state, item, options = {}) {
     item.error = `Skipped by source triage: ${triage.reason}`;
     return 'discarded';
   }
-  if (triage.urgent && !item.urgent) item.urgent = triage.urgent;
+  if (triage.urgent) item.urgent = triage.urgent;
+  else if (item.sourceId !== 'forward') delete item.urgent;
   const providers = llmProvidersFromEnv();
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
@@ -345,6 +380,7 @@ async function scanUnlocked(state, options = {}) {
           videoUrl: feedItem.videoUrl || null,
           mediaPolicy: source.mediaPolicy || 'auto',
           feedPublishedAt: feedItem.published || null,
+          contentLineCount: feedItem.contentLineCount ?? 0,
           status: 'new',
           retries: 0,
           createdAt: new Date().toISOString(),
@@ -388,7 +424,7 @@ async function scanUnlocked(state, options = {}) {
   const pending = pendingSelection.items;
   for (let index = 0; index < pending.length; index += 1) {
     const item = pending[index];
-    if (index > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
+    if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
     const result = await processItem(state, item, { scheduled });
     if (result === 'rate_limited') {
       stats.rateLimited = true;

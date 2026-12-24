@@ -25,6 +25,24 @@ export function stripHtml(html) {
     .trim();
 }
 
+function stripHtmlLines(html) {
+  if (!html) return '';
+  const decoded = decodeEntities(String(html));
+  return decodeEntities(
+    decoded
+      .replace(/<\?(xml|php)[\s\S]*?\?>/gi, ' ')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(?:p|div|blockquote|li|h[1-6]|tr)>/gi, '\n')
+      .replace(/<[^>]+>/g, ' '),
+  )
+    .replace(/[\t\r\f\v ]+/g, ' ')
+    .replace(/ *\n+ */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function tag(block, name) {
   const m = block.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, 'i'));
   if (!m) return '';
@@ -104,6 +122,7 @@ export function sanitizeTelegramMirrorContent(html) {
   return String(html || '')
     .replace(/<div\b[^>]*class=["'][^"']*rsshub-quote[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, ' ')
     .replace(/<blockquote\b[^>]*>[\s\S]*?<\/blockquote>/gi, ' ')
+    .replace(/@\s*<a\b[^>]*>\s*[A-Za-z0-9_]+\s*<\/a>/gi, ' ')
     .replace(/<a\b[^>]*>\s*@[A-Za-z0-9_]+\s*<\/a>/gi, ' ')
     .replace(/\s+@[A-Za-z0-9_]+\s*$/g, '');
 }
@@ -119,6 +138,8 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
   }
   const rawContent = tag(block, 'content:encoded') || tag(block, 'content') || tag(block, 'description') || tag(block, 'summary');
   const contentHtml = sanitizeTelegramMirror ? sanitizeTelegramMirrorContent(rawContent) : rawContent;
+  const contentWithLines = stripHtmlLines(contentHtml);
+  const contentLineCount = contentWithLines ? contentWithLines.split('\n').filter((line) => line.trim()).length : 0;
   const image = extractImage(block, rawContent);
   const videoUrl = extractVideo(block, rawContent);
   const guid = tag(block, 'guid') || tag(block, 'id');
@@ -131,6 +152,7 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
     image,
     videoUrl,
     content: stripHtml(contentHtml).slice(0, 3000),
+    contentLineCount,
   };
 }
 

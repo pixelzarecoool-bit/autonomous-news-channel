@@ -105,7 +105,8 @@ export async function processItem(store, tg, env, item, options = {}) {
     await store.updateItem(item);
     return 'discarded';
   }
-  if (triage.urgent && !item.urgent) item.urgent = triage.urgent;
+  if (triage.urgent) item.urgent = triage.urgent;
+  else if (item.sourceId !== 'forward') delete item.urgent;
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
@@ -207,6 +208,7 @@ async function collectCandidates(sources, { scheduled, stats }) {
           videoUrl: feedItem.videoUrl || null,
           mediaPolicy: source.mediaPolicy || 'auto',
           feedPublishedAt: feedItem.published || null,
+          contentLineCount: feedItem.contentLineCount ?? 0,
           status: 'new',
           retries: 0,
           createdAt: new Date().toISOString(),
@@ -331,7 +333,7 @@ async function scanUnlocked(store, tg, env, options = {}) {
   const pending = pendingSelection.items;
   for (let index = 0; index < pending.length; index += 1) {
     const item = pending[index];
-    if (index > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
+    if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
     const result = await processItem(store, tg, env, item, { scheduled, sources: allSources });
     if (result === 'rate_limited') {
       stats.rateLimited = true;

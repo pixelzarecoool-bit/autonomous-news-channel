@@ -84,6 +84,12 @@ test('buildAiLog shows readable attribution, generation details, and model total
   assert.ok(log.includes('1 older item(s) without AI metadata were omitted.'));
 });
 
+test('AI log prefers the media type that actually published', () => {
+  const log = buildAiLog([{ ...items[0], publishedMedia: 'text' }], 1);
+  assert.ok(log.includes('Media: text'));
+  assert.ok(!log.includes('Media: photo'));
+});
+
 test('buildAiLog defaults to five recent generations and reports the omitted count', () => {
   const many = Array.from({ length: 8 }, (_, index) => ({
     id: index + 1,

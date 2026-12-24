@@ -77,7 +77,10 @@ function classifyUrgentReport(item, source = {}) {
   const policy = normalizeSourcePolicy(source);
   if (!policy.urgentReports) return null;
   const raw = itemText(item);
-  if (!raw || raw.split(/\r?\n/).filter((line) => line.trim()).length > 2) return null;
+  const hasLineCount = Number.isInteger(item?.contentLineCount);
+  const lineCount = hasLineCount ? item.contentLineCount : String(raw || "").split(/\r?\n/).filter((line) => line.trim()).length;
+  const missingMirrorLineCount = policy.telegramMirror && !hasLineCount && !/\r?\n/.test(String(raw || ""));
+  if (!raw || lineCount > 1 || missingMirrorLineCount) return null;
   const text = compactText(raw);
   if (!text || text.length > 700 || !URGENT_EVENT_RE.test(text)) return null;
   return { type: RUMOR_RE.test(text) ? "rumor" : "report" };
@@ -380,7 +383,7 @@ var DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,
   pendingPerScan: 5,
-  scheduledPendingPerScan: 1,
+  scheduledPendingPerScan: 3,
   sourcesPerScan: 3,
   scheduledSourcesPerScan: null,
   feedItemLimit: 10,
@@ -634,6 +637,13 @@ function stripHtml(html) {
     html.replace(/<\?(xml|php)[\s\S]*?\?>/g, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ")
   ).replace(/\s+/g, " ").trim();
 }
+function stripHtmlLines(html) {
+  if (!html) return "";
+  const decoded = decodeEntities(String(html));
+  return decodeEntities(
+    decoded.replace(/<\?(xml|php)[\s\S]*?\?>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(?:p|div|blockquote|li|h[1-6]|tr)>/gi, "\n").replace(/<[^>]+>/g, " ")
+  ).replace(/[\t\r\f\v ]+/g, " ").replace(/ *\n+ */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
 function tag(block, name) {
   const m = block.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, "i"));
   if (!m) return "";
@@ -699,7 +709,7 @@ function cleanUrl(url) {
   }
 }
 function sanitizeTelegramMirrorContent(html) {
-  return String(html || "").replace(/<div\b[^>]*class=["'][^"']*rsshub-quote[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, " ").replace(/<blockquote\b[^>]*>[\s\S]*?<\/blockquote>/gi, " ").replace(/<a\b[^>]*>\s*@[A-Za-z0-9_]+\s*<\/a>/gi, " ").replace(/\s+@[A-Za-z0-9_]+\s*$/g, "");
+  return String(html || "").replace(/<div\b[^>]*class=["'][^"']*rsshub-quote[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, " ").replace(/<blockquote\b[^>]*>[\s\S]*?<\/blockquote>/gi, " ").replace(/@\s*<a\b[^>]*>\s*[A-Za-z0-9_]+\s*<\/a>/gi, " ").replace(/<a\b[^>]*>\s*@[A-Za-z0-9_]+\s*<\/a>/gi, " ").replace(/\s+@[A-Za-z0-9_]+\s*$/g, "");
 }
 function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
   const title = stripHtml(tag(block, "title"));
@@ -712,6 +722,8 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
   }
   const rawContent = tag(block, "content:encoded") || tag(block, "content") || tag(block, "description") || tag(block, "summary");
   const contentHtml = sanitizeTelegramMirror ? sanitizeTelegramMirrorContent(rawContent) : rawContent;
+  const contentWithLines = stripHtmlLines(contentHtml);
+  const contentLineCount = contentWithLines ? contentWithLines.split("\n").filter((line) => line.trim()).length : 0;
   const image = extractImage(block, rawContent);
   const videoUrl = extractVideo(block, rawContent);
   const guid = tag(block, "guid") || tag(block, "id");
@@ -723,7 +735,8 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
     published,
     image,
     videoUrl,
-    content: stripHtml(contentHtml).slice(0, 3e3)
+    content: stripHtml(contentHtml).slice(0, 3e3),
+    contentLineCount
   };
 }
 function parseFeed(xml, { limit = 20, sanitizeTelegramMirror = false } = {}) {
@@ -926,6 +939,16 @@ async function sendVideo(env, chatId, bytes, caption) {
   if (!data.ok) throw new Error(`sendVideo: ${data.description}`);
   return data.result;
 }
+async function sendMediaUrl(env, method, chatId, url, caption, field) {
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: String(chatId), [field]: url, caption: caption.slice(0, 1e3), parse_mode: "HTML" })
+  }, TELEGRAM_TIMEOUT_MS);
+  const data = await res.json();
+  if (!data.ok) throw new Error(`${method}: ${data.description}`);
+  return data.result;
+}
 async function publishItem(env, tg, channelId, item, channelUsername, includeSource = true) {
   const text = buildPostText({
     post: item.post,
@@ -937,21 +960,44 @@ async function publishItem(env, tg, channelId, item, channelUsername, includeSou
   });
   const mediaAllowed = !["text_only", "none"].includes(item.mediaPolicy);
   if (mediaAllowed && (item.videoFileId || item.videoUrl)) {
+    if (item.videoUrl) {
+      try {
+        const result = await sendMediaUrl(env, "sendVideo", channelId, item.videoUrl, text, "video");
+        item.publishedMedia = "video";
+        return result;
+      } catch (e) {
+        console.warn("video URL publish failed, trying download", { error: e.message });
+      }
+    }
     try {
       const bytes = item.videoFileId ? await telegramFileBytes(env, item.videoFileId) : await fetchBytes(item.videoUrl);
-      return await sendVideo(env, channelId, bytes, text);
+      const result = await sendVideo(env, channelId, bytes, text);
+      item.publishedMedia = "video";
+      return result;
     } catch (e) {
       console.warn("video publish failed, falling back to other media", { error: e.message });
     }
   }
   if (mediaAllowed && (item.photoFileId || item.imageUrl)) {
+    if (item.imageUrl) {
+      try {
+        const result = await sendMediaUrl(env, "sendPhoto", channelId, item.imageUrl, text, "photo");
+        item.publishedMedia = "photo";
+        return result;
+      } catch (e) {
+        console.warn("photo URL publish failed, trying download", { error: e.message });
+      }
+    }
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
-      return await sendPhoto(env, channelId, bytes, text);
+      const result = await sendPhoto(env, channelId, bytes, text);
+      item.publishedMedia = "photo";
+      return result;
     } catch (e) {
       console.warn("photo publish failed, falling back to text only", { error: e.message });
     }
   }
+  item.publishedMedia = "text";
   return tg("sendMessage", { chat_id: channelId, text });
 }
 
@@ -1340,7 +1386,8 @@ async function processItem(store, tg, env, item, options = {}) {
     await store.updateItem(item);
     return "discarded";
   }
-  if (triage.urgent && !item.urgent) item.urgent = triage.urgent;
+  if (triage.urgent) item.urgent = triage.urgent;
+  else if (item.sourceId !== "forward") delete item.urgent;
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log("no LLM keys configured, leaving item new", { itemId: item.id });
@@ -1438,6 +1485,7 @@ async function collectCandidates(sources, { scheduled, stats }) {
           videoUrl: feedItem.videoUrl || null,
           mediaPolicy: source.mediaPolicy || "auto",
           feedPublishedAt: feedItem.published || null,
+          contentLineCount: feedItem.contentLineCount ?? 0,
           status: "new",
           retries: 0,
           createdAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -1558,7 +1606,7 @@ async function scanUnlocked(store, tg, env, options = {}) {
   const pending = pendingSelection.items;
   for (let index2 = 0; index2 < pending.length; index2 += 1) {
     const item = pending[index2];
-    if (index2 > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
+    if (index2 > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
     const result = await processItem(store, tg, env, item, { scheduled, sources: allSources });
     if (result === "rate_limited") {
       stats.rateLimited = true;
@@ -1761,6 +1809,7 @@ function sourceText(item) {
   return cleanName === cleanId ? cleanId : `${cleanName} (${cleanId})`;
 }
 function mediaLabel(item) {
+  if (["video", "photo", "text"].includes(item.publishedMedia)) return item.publishedMedia;
   if (item.videoFileId || item.raw?.videoFileId) return "video";
   if (item.photoFileId || item.imageUrl || item.raw?.photoFileId || item.raw?.imageUrl) return "photo";
   return "none";

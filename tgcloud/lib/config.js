@@ -232,7 +232,7 @@ export const DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,
   pendingPerScan: 5,
-  scheduledPendingPerScan: 1,
+  scheduledPendingPerScan: 3,
   sourcesPerScan: 3,
   scheduledSourcesPerScan: null,
   feedItemLimit: 10,
