@@ -1,7 +1,8 @@
-import { mergeSources } from '../../tgcloud/lib/config.js';
+import { mergeSources, reconcileSources, SOURCE_PRESET_VERSION } from '../../tgcloud/lib/config.js';
 
 export function createStore(env) {
   const DB = env.DB;
+  let migrationChecked = false;
 
   async function getSetting(key, fallback = null) {
     const row = await DB.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
@@ -20,7 +21,23 @@ export function createStore(env) {
   }
 
   async function getSources() {
-    return mergeSources(await getSetting('sources', null));
+    const stored = await getSetting('sources', null);
+    let sources = mergeSources(stored);
+    if (!migrationChecked && Array.isArray(stored)) {
+      migrationChecked = true;
+      const version = await getSetting('source_preset_version', 0);
+      if (version < SOURCE_PRESET_VERSION) {
+        if (stored.length > 0) {
+          const migrated = reconcileSources(sources);
+          if (migrated.changed) {
+            await setSources(migrated.sources);
+            sources = migrated.sources;
+          }
+        }
+        await setSetting('source_preset_version', SOURCE_PRESET_VERSION);
+      }
+    }
+    return sources;
   }
 
   async function setSources(sources) {

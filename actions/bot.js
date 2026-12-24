@@ -7,7 +7,7 @@ import { explainError } from '../tgcloud/lib/errors.js';
 import { buildPostText, approvalKeyboard, adminMenuKeyboard, normalizeUrgentPost } from '../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
-import { DEFAULT_SOURCES, DEFAULTS, mergeSources, findDefaultSource } from '../tgcloud/lib/config.js';
+import { DEFAULT_SOURCES, DEFAULTS, mergeSources, findDefaultSource, reconcileSources, SOURCE_PRESET_VERSION } from '../tgcloud/lib/config.js';
 import { isStaleItem } from '../tgcloud/lib/items.js';
 import { buildAiLog } from '../tgcloud/lib/aiLog.js';
 import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../tgcloud/lib/dedup.js';
@@ -54,6 +54,7 @@ function defaultState() {
     lastScan: null,
     scanLock: null,
     scanCursor: 0,
+    sourcePresetVersion: SOURCE_PRESET_VERSION,
   };
 }
 
@@ -61,7 +62,16 @@ export function loadState(statePath = STATE_PATH) {
   const base = defaultState();
   if (!fs.existsSync(statePath)) return base;
   const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-  return { ...base, ...saved, sources: mergeSources(saved.sources ?? null) };
+  let sources = mergeSources(saved.sources ?? null);
+  let sourcePresetVersion = saved.sourcePresetVersion || 0;
+  if (Array.isArray(saved.sources) && sourcePresetVersion < SOURCE_PRESET_VERSION) {
+    if (saved.sources.length > 0) {
+      const migrated = reconcileSources(sources);
+      sources = migrated.sources;
+    }
+    sourcePresetVersion = SOURCE_PRESET_VERSION;
+  }
+  return { ...base, ...saved, sources, sourcePresetVersion };
 }
 
 export function saveState(state, statePath = STATE_PATH) {
@@ -566,7 +576,14 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
         const url = args[0];
         if (!url || !/^https?:\/\//i.test(url)) return reply(message.chat.id, 'Usage: /addsource <rss_url> [name]');
         const preset = findDefaultSource(url);
-        if (state.sources.some((source) => source.url === url || (preset && source.id === preset.id))) return reply(message.chat.id, 'This source was already added.');
+        const existing = state.sources.find((source) => source.url === url || (preset && source.id === preset.id));
+        if (existing) {
+          if (existing.active === false) {
+            existing.active = true;
+            return reply(message.chat.id, `✅ Source re-enabled: ${existing.name}`);
+          }
+          return reply(message.chat.id, 'This source was already added.');
+        }
         const name = args.slice(1).join(' ') || preset?.name || new URL(url).hostname;
         const source = preset
           ? { ...preset, name }

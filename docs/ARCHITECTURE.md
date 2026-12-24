@@ -103,7 +103,7 @@ tgcloud/handlers, tasks, schema.js, endpoints   Telegram Serverless edition
 ## Data model
 
 **Cloudflare (D1)** — `cloudflare/schema.sql`:
-- `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `auto_publish`, `last_scan`, `scan_source_cursor`, `market_oil_last` (Brent snapshot for daily change), `scan_lock` (short lease), and `expired:<guid|url-fingerprint>` tombstones used to prevent deleted stories from being ingested again.
+- `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `source_preset_version`, `auto_publish`, `last_scan`, `scan_source_cursor`, `market_oil_last` (Brent snapshot for daily change), `scan_lock` (short lease), and `expired:<guid|url-fingerprint>` tombstones used to prevent deleted stories from being ingested again. The versioned source migration updates non-empty legacy lists once and never repopulates an intentionally empty list.
 - `items(id INTEGER PK, guid TEXT UNIQUE, data TEXT)` — `data` is the full item JSON (source, title, url, content, post, status, retries, imageUrl, videoUrl, mediaPolicy, photoFileId, videoFileId, urgent, importance, `dedup` fingerprints, `feedPublishedAt`, `ai` provider/model/generatedAt metadata, …). Status flow: `new → draft|published|rejected|failed`; scans delete unapproved items older than three days while retaining published items and permanent GUID/URL tombstones.
 
 **GitHub Actions** — the same shape serialized into `state/state.json`.

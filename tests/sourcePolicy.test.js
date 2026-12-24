@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULTS, DEFAULT_SOURCES } from '../tgcloud/lib/config.js';
+import { DEFAULTS, DEFAULT_SOURCES, reconcileSources, SOURCE_PRESET_VERSION } from '../tgcloud/lib/config.js';
 import {
   classifyUrgentReport,
   selectPendingItems,
@@ -24,6 +24,22 @@ test('default sources prioritize Telegram and retain one low-priority Iranian fe
   assert.deepEqual(iranianSources.map((source) => source.id), ['irna']);
   assert.equal(iranianSources[0].reviewMode, 'admin_review');
   assert.ok(iranianSources[0].priority < 50);
+});
+
+test('source migration adds presets and retires old Iranian feeds without touching empty lists', () => {
+  const migrated = reconcileSources([
+    { id: 'isna', name: 'ISNA', active: true },
+    { id: 'custom', name: 'Custom', active: true },
+  ]);
+  assert.equal(migrated.changed, true);
+  assert.ok(!migrated.sources.some((source) => source.id === 'isna'));
+  assert.ok(migrated.sources.some((source) => source.id === 'custom'));
+  for (const id of ['wfwitness', 'vahidonline', 'guardian-world', 'euronews', 'nyt-world', 'axios', 'irna']) {
+    assert.ok(migrated.sources.some((source) => source.id === id), id);
+  }
+  assert.equal(reconcileSources(migrated.sources).changed, false);
+  assert.deepEqual(reconcileSources([]), { sources: [], changed: false });
+  assert.equal(SOURCE_PRESET_VERSION, 1);
 });
 
 test('scheduled scan defaults stay within lightweight batch limits', () => {

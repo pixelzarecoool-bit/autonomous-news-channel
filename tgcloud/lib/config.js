@@ -163,6 +163,24 @@ export function findDefaultSource(url) {
   return DEFAULT_SOURCES.find((source) => source.url.replace(/\/+$/, '') === normalized) || null;
 }
 
+export const SOURCE_PRESET_VERSION = 1;
+const RETIRED_SOURCE_IDS = new Set(['isna', 'hamshahri', 'tabnak', 'zoomit']);
+
+export function reconcileSources(stored) {
+  if (!Array.isArray(stored) || stored.length === 0) {
+    return { sources: Array.isArray(stored) ? [...stored] : [], changed: false };
+  }
+  const sources = stored.filter((source) => !RETIRED_SOURCE_IDS.has(source.id));
+  let changed = sources.length !== stored.length;
+  for (const preset of DEFAULT_SOURCES) {
+    if (!sources.some((source) => source.id === preset.id)) {
+      sources.push({ ...preset });
+      changed = true;
+    }
+  }
+  return { sources, changed };
+}
+
 export const DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,

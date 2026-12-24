@@ -199,7 +199,15 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
         if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, 'Usage: /addsource <rss_url> [name]');
         const sources = await store.getSources();
         const preset = findDefaultSource(url);
-        if (sources.some((source) => source.url === url || (preset && source.id === preset.id))) return reply(tg, message.chat.id, 'This source was already added.');
+        const existing = sources.find((source) => source.url === url || (preset && source.id === preset.id));
+        if (existing) {
+          if (existing.active === false) {
+            existing.active = true;
+            await store.setSources(sources);
+            return reply(tg, message.chat.id, `✅ Source re-enabled: ${existing.name}`);
+          }
+          return reply(tg, message.chat.id, 'This source was already added.');
+        }
         const name = args.slice(1).join(' ') || preset?.name || new URL(url).hostname;
         const source = preset
           ? { ...preset, name }

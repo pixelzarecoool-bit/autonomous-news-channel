@@ -293,6 +293,22 @@ function findDefaultSource(url) {
   const normalized = String(url || "").replace(/\/+$/, "");
   return DEFAULT_SOURCES.find((source) => source.url.replace(/\/+$/, "") === normalized) || null;
 }
+var SOURCE_PRESET_VERSION = 1;
+var RETIRED_SOURCE_IDS = /* @__PURE__ */ new Set(["isna", "hamshahri", "tabnak", "zoomit"]);
+function reconcileSources(stored) {
+  if (!Array.isArray(stored) || stored.length === 0) {
+    return { sources: Array.isArray(stored) ? [...stored] : [], changed: false };
+  }
+  const sources = stored.filter((source) => !RETIRED_SOURCE_IDS.has(source.id));
+  let changed = sources.length !== stored.length;
+  for (const preset of DEFAULT_SOURCES) {
+    if (!sources.some((source) => source.id === preset.id)) {
+      sources.push({ ...preset });
+      changed = true;
+    }
+  }
+  return { sources, changed };
+}
 var DEFAULTS = {
   autoPublish: false,
   maxRetries: 3,
@@ -315,6 +331,7 @@ var DEFAULTS = {
 // cloudflare/src/store.js
 function createStore(env) {
   const DB = env.DB;
+  let migrationChecked = false;
   async function getSetting(key, fallback = null) {
     const row = await DB.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
     if (!row) return fallback;
@@ -328,7 +345,23 @@ function createStore(env) {
     await DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, JSON.stringify(value)).run();
   }
   async function getSources() {
-    return mergeSources(await getSetting("sources", null));
+    const stored = await getSetting("sources", null);
+    let sources = mergeSources(stored);
+    if (!migrationChecked && Array.isArray(stored)) {
+      migrationChecked = true;
+      const version = await getSetting("source_preset_version", 0);
+      if (version < SOURCE_PRESET_VERSION) {
+        if (stored.length > 0) {
+          const migrated = reconcileSources(sources);
+          if (migrated.changed) {
+            await setSources(migrated.sources);
+            sources = migrated.sources;
+          }
+        }
+        await setSetting("source_preset_version", SOURCE_PRESET_VERSION);
+      }
+    }
+    return sources;
   }
   async function setSources(sources) {
     await setSetting("sources", sources);
@@ -1878,7 +1911,15 @@ Usage: /source <on|off>`);
         if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, "Usage: /addsource <rss_url> [name]");
         const sources = await store.getSources();
         const preset = findDefaultSource(url);
-        if (sources.some((source2) => source2.url === url || preset && source2.id === preset.id)) return reply(tg, message.chat.id, "This source was already added.");
+        const existing = sources.find((source2) => source2.url === url || preset && source2.id === preset.id);
+        if (existing) {
+          if (existing.active === false) {
+            existing.active = true;
+            await store.setSources(sources);
+            return reply(tg, message.chat.id, `\u2705 Source re-enabled: ${existing.name}`);
+          }
+          return reply(tg, message.chat.id, "This source was already added.");
+        }
         const name = args.slice(1).join(" ") || preset?.name || new URL(url).hostname;
         const source = preset ? { ...preset, name } : { id: hashText(url), type: "rss", url, name, active: true, reviewMode: "draft_only" };
         sources.push(source);

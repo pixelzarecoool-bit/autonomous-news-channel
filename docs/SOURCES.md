@@ -67,7 +67,7 @@ Unknown custom URLs added through `/addsource` start in `draft_only` mode. Built
 
 ## Recommended rollout
 
-1. Existing stored source lists are not automatically rewritten. Use `/addsource` with the preset URLs you want and `/sourcelist` + `/deletesource <id>` to retire old Iranian or duplicate feeds. This avoids resurrecting sources you previously deleted.
+1. After this PR is deployed, a one-time versioned migration updates non-empty Cloudflare source lists: it adds missing presets and removes `isna`, `hamshahri`, `tabnak` and `zoomit`. Custom sources and published history are preserved, and retired sources' unapproved queue items are cleaned on the next scan. An intentionally empty list is marked as migrated and is not automatically repopulated. `/addsource` and `/deletesource` remain available for manual adjustments.
 2. Use the lightweight `*/5 * * * *` news cron with priority-aware batches. If deploying through the dashboard, update the trigger there as well as deploying `cloudflare/worker.bundle.js`.
 3. For a new mirror, establish a first-scan backlog baseline rather than queueing old posts. Deduplicate by original Telegram URL, then apply canonical URL and story-level deduplication.
 4. Urgent short explosion/attack reports from configured Telegram sources are forced to high importance and formatted as one Persian line with `گزارش مردمی` or `شایعه`. They auto-publish only when `/autopublish` is on and the source policy allows it; uncertainty must remain visible.
