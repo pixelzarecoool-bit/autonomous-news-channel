@@ -4,19 +4,24 @@ import { pathToFileURL } from 'node:url';
 import { parseFeed, itemGuid, hashText, cleanUrl } from '../tgcloud/lib/rss.js';
 import { classifyForward } from '../tgcloud/lib/forward.js';
 import { explainError } from '../tgcloud/lib/errors.js';
-import { buildPostText, approvalKeyboard } from '../tgcloud/lib/format.js';
+import { buildPostText, approvalKeyboard, adminMenuKeyboard, normalizeUrgentPost } from '../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
-import { DEFAULT_SOURCES, DEFAULTS, mergeSources } from '../tgcloud/lib/config.js';
+import { DEFAULT_SOURCES, DEFAULTS, mergeSources, findDefaultSource, reconcileSources, SOURCE_PRESET_VERSION } from '../tgcloud/lib/config.js';
 import { isStaleItem } from '../tgcloud/lib/items.js';
 import { buildAiLog } from '../tgcloud/lib/aiLog.js';
-import { dedupMetadata, findDuplicate, permanentDedupKeys } from '../tgcloud/lib/dedup.js';
+import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../tgcloud/lib/dedup.js';
+import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItems } from '../tgcloud/lib/sourcePolicy.js';
+import { fetchWithTimeout, readResponseBytes } from '../tgcloud/lib/http.js';
 
 const STATE_PATH = process.env.STATE_PATH || 'state/state.json';
 const DRY_RUN = process.env.DRY_RUN === '1';
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const MENU_COMMANDS = { scan: '/scan', queue: '/queue', status: '/status', sources: '/sourcelist', ailog: '/ailog' };
+const REVIEW_MODE_LABELS = { auto_important: 'Auto important', important_only: 'Important only', admin_review: 'Admin review', draft_only: 'Draft only' };
 
-const HELP = `🗞 Iran Line — admin commands:
+const HELP = `🗞 Iran Line — Control Room
+Use the buttons below or these admin commands:
 
 /setup — bootstrap admin
 (or forward a post from your channel to auto-set it)
@@ -27,7 +32,7 @@ const HELP = `🗞 Iran Line — admin commands:
 /sourcelist — list sources
 /deletesource <id> — delete source
 /autopublish <on|off> — auto-publish important news
-/scan — scan sources now
+/scan — process the next lightweight source batch
 /ailog [1-10] — detailed AI/source log (default 5)
 /queue — review drafts
 /status — bot status
@@ -48,6 +53,8 @@ function defaultState() {
     expiredGuids: {},
     lastScan: null,
     scanLock: null,
+    scanCursor: 0,
+    sourcePresetVersion: SOURCE_PRESET_VERSION,
   };
 }
 
@@ -55,7 +62,16 @@ export function loadState(statePath = STATE_PATH) {
   const base = defaultState();
   if (!fs.existsSync(statePath)) return base;
   const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-  return { ...base, ...saved, sources: mergeSources(saved.sources ?? null) };
+  let sources = mergeSources(saved.sources ?? null);
+  let sourcePresetVersion = saved.sourcePresetVersion || 0;
+  if (Array.isArray(saved.sources) && sourcePresetVersion < SOURCE_PRESET_VERSION) {
+    if (saved.sources.length > 0) {
+      const migrated = reconcileSources(sources);
+      sources = migrated.sources;
+    }
+    sourcePresetVersion = SOURCE_PRESET_VERSION;
+  }
+  return { ...base, ...saved, sources, sourcePresetVersion };
 }
 
 export function saveState(state, statePath = STATE_PATH) {
@@ -69,11 +85,11 @@ async function tg(method, params = {}) {
   if ((method === 'sendMessage' || method === 'sendPhoto') && !params.parse_mode) {
     params = { ...params, parse_mode: 'HTML' };
   }
-  const res = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, {
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${TOKEN}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
-  });
+  }, 20000);
   const data = await res.json();
   if (!data.ok) throw new Error(`${method}: ${data.description}`);
   return data.result;
@@ -145,16 +161,16 @@ function cleanupInactiveSourceItems(state, knownSourceIds) {
 }
 
 async function fetchBytes(url) {
-  const res = await fetch(url);
+  const res = await fetchWithTimeout(fetch, url, {}, DEFAULTS.fetchTimeoutMs);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return new Uint8Array(await res.arrayBuffer());
+  return readResponseBytes(res, DEFAULTS.mediaMaxBytes);
 }
 
 async function telegramFileBytes(fileId) {
   const file = await tg('getFile', { file_id: fileId });
-  const res = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`);
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`, {}, 20000);
   if (!res.ok) throw new Error(`file download HTTP ${res.status}`);
-  return new Uint8Array(await res.arrayBuffer());
+  return readResponseBytes(res, DEFAULTS.mediaMaxBytes);
 }
 
 async function sendPhoto(chatId, bytes, caption) {
@@ -163,7 +179,7 @@ async function sendPhoto(chatId, bytes, caption) {
   form.append('photo', new Blob([bytes], { type: 'image/jpeg' }), 'photo.jpg');
   form.append('caption', caption.slice(0, 1000));
   form.append('parse_mode', 'HTML');
-  const res = await fetch(`https://api.telegram.org/bot${TOKEN}/sendPhoto`, { method: 'POST', body: form });
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${TOKEN}/sendPhoto`, { method: 'POST', body: form }, 20000);
   const data = await res.json();
   if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
   return data.result;
@@ -175,7 +191,7 @@ async function sendVideo(chatId, bytes, caption) {
   form.append('video', new Blob([bytes], { type: 'video/mp4' }), 'video.mp4');
   form.append('caption', caption.slice(0, 1000));
   form.append('parse_mode', 'HTML');
-  const res = await fetch(`https://api.telegram.org/bot${TOKEN}/sendVideo`, { method: 'POST', body: form });
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${TOKEN}/sendVideo`, { method: 'POST', body: form }, 20000);
   const data = await res.json();
   if (!data.ok) throw new Error(`sendVideo: ${data.description}`);
   return data.result;
@@ -190,16 +206,17 @@ async function publishItem(state, item) {
       console.warn('getChat failed', { error: e.message });
     }
   }
-  const text = buildPostText({ post: item.post, title: item.title, sourceLabel: item.sourceLabel || item.sourceName, channelUsername: state.channelUsername, includeSource: state.showSource !== false });
-  if (item.videoFileId) {
+  const text = buildPostText({ post: item.post, title: item.title, sourceLabel: item.sourceLabel || item.sourceName, channelUsername: state.channelUsername, includeSource: state.showSource !== false, signatureBlankLine: !item.urgent });
+  const mediaAllowed = !['text_only', 'none'].includes(item.mediaPolicy);
+  if (mediaAllowed && (item.videoFileId || item.videoUrl)) {
     try {
-      const bytes = await telegramFileBytes(item.videoFileId);
+      const bytes = item.videoFileId ? await telegramFileBytes(item.videoFileId) : await fetchBytes(item.videoUrl);
       return await sendVideo(state.channelId, bytes, text);
     } catch (e) {
-      console.warn('video publish failed, falling back to text only', { error: e.message });
+      console.warn('video publish failed, falling back to other media', { error: e.message });
     }
   }
-  if (item.photoFileId || item.imageUrl) {
+  if (mediaAllowed && (item.photoFileId || item.imageUrl)) {
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(item.photoFileId) : await fetchBytes(item.imageUrl);
       return await sendPhoto(state.channelId, bytes, text);
@@ -210,13 +227,21 @@ async function publishItem(state, item) {
   return tg('sendMessage', { chat_id: state.channelId, text });
 }
 
-export function shouldPublishDirectly({ item, autoPublish, channelId }) {
-  return Boolean(autoPublish && channelId && item.sourceId !== 'forward' && item.importance === 'high');
+export function shouldPublishDirectly({ item, autoPublish, channelId, source = null }) {
+  return shouldAutoPublish({ item, source, autoPublish, channelId });
 }
 
-async function processItem(state, item) {
+async function processItem(state, item, options = {}) {
   if (item.status !== 'new') return 'skipped';
-  if (item.sourceId !== 'forward' && !state.sources.some((source) => source.id === item.sourceId && source.active !== false)) return 'skipped';
+  const source = item.sourceId === 'forward' ? null : state.sources.find((entry) => entry.id === item.sourceId && entry.active !== false);
+  if (item.sourceId !== 'forward' && !source) return 'skipped';
+  const triage = triageItem(item, source || {});
+  if (triage.skip) {
+    item.status = 'rejected';
+    item.error = `Skipped by source triage: ${triage.reason}`;
+    return 'discarded';
+  }
+  if (triage.urgent && !item.urgent) item.urgent = triage.urgent;
   const providers = llmProvidersFromEnv();
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
@@ -224,22 +249,29 @@ async function processItem(state, item) {
   }
   try {
     const { text, importance, provider, model } = await generatePost({
-      fetchFn: (url, opts) => fetch(url, opts),
+      fetchFn: (url, opts) => fetchWithTimeout(fetch, url, opts, DEFAULTS.fetchTimeoutMs),
       providers,
-      item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName },
+      item: { title: item.title, content: item.content, url: item.url, sourceName: source?.name || item.sourceName, sourceProfile: source?.profile || item.sourceProfile, urgent: item.urgent },
     });
-    item.post = normalizePost(text);
-    item.importance = importance;
+    item.post = item.urgent ? normalizeUrgentPost(text, item.urgent.type) : normalizePost(text);
+    item.importance = item.urgent ? 'high' : importance;
     item.ai = { provider, model, generatedAt: new Date().toISOString() };
     item.error = null;
-    if (shouldPublishDirectly({ item, autoPublish: state.autoPublish, channelId: state.channelId })) {
+    if (shouldDiscardForPolicy(item, source || {})) {
+      item.status = 'rejected';
+      item.error = 'Low importance for this source';
+      return 'discarded';
+    }
+    if (shouldPublishDirectly({ item, autoPublish: state.autoPublish, channelId: state.channelId, source })) {
       item.status = 'published';
       item.publishedAt = new Date().toISOString();
       await publishItem(state, item);
     } else {
       item.status = 'draft';
-      const reason = item.sourceId === 'forward' ? 'Your forward' : `Importance: ${importance}`;
-      await notifyAdmins(state, `📝 New draft #${item.id} (${reason})\n\n${item.post}`, approvalKeyboard(item.id));
+      if (!options.scheduled) {
+        const reason = item.sourceId === 'forward' ? 'Your forward' : `Importance: ${item.importance}`;
+        await notifyAdmins(state, `📝 New draft #${item.id} (${reason})\n\n${item.post}`, approvalKeyboard(item.id));
+      }
     }
   } catch (e) {
     if (e.rateLimited || String(e.message).includes('HTTP 429')) {
@@ -255,7 +287,8 @@ async function processItem(state, item) {
   return 'done';
 }
 
-async function scanUnlocked(state) {
+async function scanUnlocked(state, options = {}) {
+  const scheduled = Boolean(options.scheduled);
   const now = Date.now();
   if (!state.expiredGuids) state.expiredGuids = {};
   let cleaned = 0;
@@ -264,17 +297,35 @@ async function scanUnlocked(state) {
     removeItem(state, guid);
     cleaned += 1;
   }
-  const knownSourceIds = new Set(state.sources.map((source) => source.id));
+  const knownSourceIds = new Set(state.sources.filter((source) => source.active !== false).map((source) => source.id));
   const inactiveCleaned = cleanupInactiveSourceItems(state, knownSourceIds);
-  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, inactiveCleaned, duplicates: 0, errors: [] };
-  const active = state.sources.filter((s) => s.type === 'rss' && s.active !== false);
-  const existingItems = Object.values(state.items);
-  for (const source of active) {
+  const stats = {
+    time: new Date().toISOString(),
+    mode: scheduled ? 'scheduled' : 'manual',
+    fetched: 0,
+    inserted: 0,
+    processed: 0,
+    published: 0,
+    drafts: 0,
+    discarded: 0,
+    triageSkipped: 0,
+    cleaned,
+    inactiveCleaned,
+    duplicates: 0,
+    errors: [],
+  };
+  const active = state.sources.filter((source) => source.type === 'rss' && source.active !== false);
+  const selection = selectSourceBatch(active, { cursor: state.scanCursor || 0, limit: scheduled ? DEFAULTS.scheduledSourcesPerScan : DEFAULTS.sourcesPerScan });
+  state.scanCursor = selection.nextCursor;
+  stats.sources = selection.sources.map((source) => source.id);
+  stats.nextCursor = selection.nextCursor;
+  const index = createDedupIndex(Object.values(state.items));
+  for (const source of selection.sources) {
     try {
-      const res = await fetch(source.url);
+      const res = await fetchWithTimeout(fetch, source.url, {}, DEFAULTS.fetchTimeoutMs);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const xml = await res.text();
-      const feedItems = parseFeed(xml, { limit: DEFAULTS.feedItemLimit });
+      const feedItems = parseFeed(xml, { limit: scheduled ? DEFAULTS.scheduledFeedItemLimit : DEFAULTS.feedItemLimit });
       stats.fetched += feedItems.length;
       for (const feedItem of feedItems) {
         const candidate = {
@@ -287,72 +338,86 @@ async function scanUnlocked(state) {
           url: cleanUrl(feedItem.link),
           content: feedItem.content || '',
           imageUrl: feedItem.image || null,
+          videoUrl: feedItem.videoUrl || null,
+          mediaPolicy: source.mediaPolicy || 'auto',
           feedPublishedAt: feedItem.published || null,
           status: 'new',
           retries: 0,
           createdAt: new Date().toISOString(),
         };
         candidate.dedup = dedupMetadata(candidate);
+        const triage = triageItem(candidate, source);
+        if (triage.urgent) candidate.urgent = triage.urgent;
+        if (triage.skip) {
+          candidate.status = 'rejected';
+          candidate.error = `Skipped by source triage: ${triage.reason}`;
+        }
         const permanentKeys = permanentDedupKeys(candidate);
         if (permanentKeys.some((key) => state.expiredGuids?.[key])) {
           stats.duplicates += 1;
           continue;
         }
-        const duplicate = findDuplicate(candidate, existingItems, { now, windowMs: DEFAULTS.storyDedupWindowMs });
+        const duplicate = findDuplicate(candidate, null, { now, index });
         if (duplicate) {
           stats.duplicates += 1;
           for (const key of permanentKeys) state.expiredGuids[key] = true;
           continue;
         }
-        const id = state.nextItemId++;
-        candidate.id = id;
+        candidate.id = state.nextItemId++;
         state.items[candidate.guid] = candidate;
-        existingItems.push(candidate);
+        addDedupItem(index, candidate);
         stats.inserted += 1;
+        if (triage.skip || candidate.status === 'rejected') stats.triageSkipped += 1;
       }
     } catch (e) {
       stats.errors.push(`${source.name || source.url}: ${e.message}`);
-      console.error('feed fetch failed', { source: source.url, error: e.message });
+      console.error('feed fetch failed', { source: source.name || source.url, error: e.message });
     }
   }
   const activeSourceIds = new Set(active.map((source) => source.id));
-  const pending = Object.values(state.items)
-    .filter((item) => item.status === 'new' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId)))
-    .sort((a, b) => a.id - b.id)
-    .slice(0, DEFAULTS.pendingPerScan);
+  const pending = selectPendingItems(
+    Object.values(state.items).filter((item) => item.status === 'new' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId))),
+    state.sources,
+    { limit: scheduled ? DEFAULTS.scheduledPendingPerScan : DEFAULTS.pendingPerScan },
+  );
   for (let index = 0; index < pending.length; index += 1) {
     const item = pending[index];
-    if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
-    const result = await processItem(state, item);
+    if (index > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
+    const result = await processItem(state, item, { scheduled });
     if (result === 'rate_limited') {
       stats.rateLimited = true;
       break;
     }
     if (item.status !== 'new') stats.processed += 1;
+    if (item.status === 'published') stats.published += 1;
+    if (item.status === 'draft') stats.drafts += 1;
+    if (result === 'discarded') stats.discarded += 1;
   }
   const notices = [];
   if (stats.cleaned > 0) notices.push(`🧹 Removed ${stats.cleaned} stale item(s) older than 3 days.`);
   if (stats.inactiveCleaned > 0) notices.push(`🗑 Removed ${stats.inactiveCleaned} item(s) from inactive sources.`);
   if (stats.duplicates > 0) notices.push(`🧩 Skipped ${stats.duplicates} duplicate(s).`);
+  if (stats.triageSkipped > 0) notices.push(`🎯 Skipped ${stats.triageSkipped} item(s) by source triage.`);
   if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
   for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
   for (const item of pending) {
     if (item.status === 'failed') notices.push(`❌ Item #${item.id}: ${item.error} — ${explainError(item.error)}`);
   }
-  if (notices.length > 0) {
-    await notifyAdmins(state, `📊 Scan report — ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates\n\n${notices.join('\n')}`);
-  }
   state.lastScan = stats;
+  if (!scheduled && notices.length > 0) {
+    await notifyAdmins(state, `📊 Scan batch — ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates\n\n${notices.join('\n')}`);
+  }
   return stats;
 }
 
-async function scan(state) {
+async function scan(state, options = {}) {
+  const scheduled = Boolean(options.scheduled);
   const owner = acquireScanLock(state);
   if (!owner) {
-    return { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned: 0, inactiveCleaned: 0, duplicates: 0, errors: [], skipped: true };
+    return { time: new Date().toISOString(), mode: scheduled ? 'scheduled' : 'manual', fetched: 0, inserted: 0, processed: 0, cleaned: 0, inactiveCleaned: 0, duplicates: 0, errors: [], skipped: true };
   }
   try {
-    return await scanUnlocked(state);
+    return await scanUnlocked(state, options);
   } finally {
     releaseScanLock(state, owner);
   }
@@ -381,7 +446,10 @@ async function handleMessage(state, message) {
     return reply(message.chat.id, '⛔ Access denied — admin only.');
   }
 
-  if (command === '/start' || command === '/help') return reply(message.chat.id, HELP);
+  if (command === '/start' || command === '/help') {
+    const text = command === '/start' ? '👋 Welcome to Iran Line Control Room\n\nChoose an action below, or use /help for the command list.' : HELP;
+    return reply(message.chat.id, text, { reply_markup: adminMenuKeyboard() });
+  }
 
   if (command === '/setup') {
     if (state.adminIds.length === 0) {
@@ -399,14 +467,16 @@ async function handleMessage(state, message) {
     const counts = { new: 0, draft: 0, published: 0 };
     for (const item of Object.values(state.items)) counts[item.status] = (counts[item.status] || 0) + 1;
     const last = state.lastScan;
-    return reply(message.chat.id, `📊 Bot status
+    const lockSeconds = state.scanLock?.expiresAt ? Math.max(0, Math.ceil((state.scanLock.expiresAt - Date.now()) / 1000)) : null;
+    const topSources = [...state.sources].sort((a, b) => (b.priority || 50) - (a.priority || 50)).slice(0, 3).map((source) => `${source.name} (P${source.priority || 50})`).join(', ');
+    return reply(message.chat.id, `📊 Iran Line Control Room
 
-Admins: ${state.adminIds.length}
-Destination channel: ${state.channelId ?? '❌ not set'}
-RSS sources: ${state.sources.length} (${state.sources.filter((s) => s.active !== false).length} active)
-Auto-publish: ${state.autoPublish ? '✅ on' : '⏸ off'}
+Destination: ${state.channelId ?? '❌ not set'} | Auto-publish: ${state.autoPublish ? '✅ on' : '⏸ off'}
+Sources: ${state.sources.length} (${state.sources.filter((source) => source.active !== false).length} active)
+Top priority: ${topSources || 'none'}
 New: ${counts.new || 0} | Drafts: ${counts.draft || 0} | Published: ${counts.published || 0}
-Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.errors.length}` : 'not run yet'}`);
+Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors` : 'not run yet'}
+Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { reply_markup: adminMenuKeyboard() });
   }
 
   const origin = message.forward_origin;
@@ -505,15 +575,30 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       case '/addsource': {
         const url = args[0];
         if (!url || !/^https?:\/\//i.test(url)) return reply(message.chat.id, 'Usage: /addsource <rss_url> [name]');
-        if (state.sources.some((s) => s.url === url)) return reply(message.chat.id, 'This source was already added.');
-        const name = args.slice(1).join(' ') || new URL(url).hostname;
-        state.sources.push({ id: hashText(url), type: 'rss', url, name, active: true });
-        return reply(message.chat.id, `✅ Source added: ${name}`);
+        const preset = findDefaultSource(url);
+        const existing = state.sources.find((source) => source.url === url || (preset && source.id === preset.id));
+        if (existing) {
+          if (existing.active === false) {
+            existing.active = true;
+            return reply(message.chat.id, `✅ Source re-enabled: ${existing.name}`);
+          }
+          return reply(message.chat.id, 'This source was already added.');
+        }
+        const name = args.slice(1).join(' ') || preset?.name || new URL(url).hostname;
+        const source = preset
+          ? { ...preset, name }
+          : { id: hashText(url), type: 'rss', url, name, active: true, reviewMode: 'draft_only' };
+        state.sources.push(source);
+        return reply(message.chat.id, `✅ Source added: ${name}\nPriority: ${source.priority || 50} | ${REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || 'Auto important'}`);
       }
       case '/sourcelist': {
         if (state.sources.length === 0) return reply(message.chat.id, 'No sources added yet.');
-        const lines = state.sources.map((s, i) => `${i + 1}. ${s.active !== false ? '✅' : '⛔'} ${s.name}\n   id: ${s.id}\n   ${s.url}`);
-        return reply(message.chat.id, `Sources (${state.sources.length}):\n\n${lines.join('\n\n')}`);
+        const lines = state.sources.map((source, index) => {
+          const role = source.telegramMirror ? 'Telegram primary' : (source.priority || 50) >= 55 ? 'International core' : (source.priority || 50) <= 20 ? 'Iranian review' : 'Source';
+          const mode = REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || 'Auto important';
+          return `${index + 1}. ${source.active !== false ? '✅' : '⛔'} ${source.name} — P${source.priority || 50}\n   ${role} | ${mode} | ${source.mediaPolicy || 'auto'} media\n   id: ${source.id}\n   ${source.url}`;
+        });
+        return reply(message.chat.id, `🛰️ Sources (${state.sources.length})\n\n${lines.join('\n\n')}`);
       }
       case '/deletesource': {
         const before = state.sources.length;
@@ -532,8 +617,11 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       }
       case '/scan': {
         const stats = await scan(state);
-        if (stats.skipped) return reply(message.chat.id, '⏳ A scan is already running. Please try again shortly.');
-        return reply(message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates || 0} duplicates, ${stats.errors.length} errors.`);
+        if (stats.skipped) {
+          const seconds = state.scanLock?.expiresAt ? Math.max(0, Math.ceil((state.scanLock.expiresAt - Date.now()) / 1000)) : null;
+          return reply(message.chat.id, `⏳ A scan batch is already running${seconds === null ? '' : ` (${seconds}s lock remaining)`}. Please try again shortly.`);
+        }
+        return reply(message.chat.id, `✅ Scan batch complete\nSources: ${stats.sources?.join(', ') || 'none'}\n${stats.inserted} new | ${stats.processed} processed | ${stats.published || 0} published | ${stats.duplicates || 0} duplicates | ${stats.triageSkipped || 0} triaged out | ${stats.errors.length} errors`);
       }
       case '/ailog': {
         const limit = args[0] === undefined ? 5 : Number(args[0]);
@@ -550,7 +638,9 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
           .slice(0, 5);
         if (drafts.length === 0) return reply(message.chat.id, '📭 Draft queue is empty.');
         for (const item of drafts) {
-          await reply(message.chat.id, `📝 Draft #${item.id} — ${item.title}\n\n${item.post || ''}`, { reply_markup: approvalKeyboard(item.id) });
+          const badge = item.urgent ? '🚨 URGENT' : item.importance === 'high' ? '🔥 HIGH' : '📝 REVIEW';
+          const media = item.videoFileId || item.videoUrl ? 'video' : item.photoFileId || item.imageUrl ? 'photo' : 'text';
+          await reply(message.chat.id, `📰 Draft #${item.id} ${badge}\nSource: ${item.sourceLabel || item.sourceName || item.sourceId} | Importance: ${item.importance || 'unknown'} | Media: ${media}\n\n${item.post || item.title || ''}`, { reply_markup: approvalKeyboard(item.id) });
         }
         return;
       }
@@ -563,7 +653,14 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
 async function handleCallback(state, query) {
   const answer = (text) => tg('answerCallbackQuery', { callback_query_id: query.id, text });
   if (!isAdmin(state, query.from?.id)) return answer('⛔ Access denied');
-  const [action, rawId] = String(query.data || '').split(':');
+  const data = String(query.data || '');
+  if (data.startsWith('menu:')) {
+    const command = MENU_COMMANDS[data.slice(5)];
+    if (!command || !query.message?.chat) return answer('❌ Menu action unavailable');
+    await answer('Opening…');
+    return handleMessage(state, { chat: query.message.chat, from: query.from, text: command });
+  }
+  const [action, rawId] = data.split(':');
   const itemId = Number(rawId);
   if (!['approve', 'reject'].includes(action) || !Number.isInteger(itemId)) return answer('Invalid action');
   const item = Object.values(state.items).find((i) => i.id === itemId);

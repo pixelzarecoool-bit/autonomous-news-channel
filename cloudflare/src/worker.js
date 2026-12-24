@@ -15,7 +15,7 @@ const COMMANDS = [
   { command: 'sourcelist', description: 'List sources' },
   { command: 'deletesource', description: 'Delete source' },
   { command: 'autopublish', description: 'Auto-publish important news (on|off)' },
-  { command: 'scan', description: 'Scan sources now' },
+  { command: 'scan', description: 'Process next source batch' },
   { command: 'market', description: 'Post market report now' },
   { command: 'ailog', description: 'Detailed AI/source generation log' },
   { command: 'queue', description: 'Review drafts' },
@@ -65,7 +65,7 @@ export default {
         const result = await runMarketReport(store, tg, env);
         console.log(JSON.stringify(result));
       } else {
-        const stats = await scan(store, tg, env);
+        const stats = await scan(store, tg, env, { scheduled: true });
         console.log(JSON.stringify(stats));
       }
     } catch (e) {

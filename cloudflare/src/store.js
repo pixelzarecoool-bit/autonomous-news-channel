@@ -1,7 +1,8 @@
-import { mergeSources } from '../../tgcloud/lib/config.js';
+import { mergeSources, reconcileSources, SOURCE_PRESET_VERSION } from '../../tgcloud/lib/config.js';
 
 export function createStore(env) {
   const DB = env.DB;
+  let migrationChecked = false;
 
   async function getSetting(key, fallback = null) {
     const row = await DB.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
@@ -20,7 +21,23 @@ export function createStore(env) {
   }
 
   async function getSources() {
-    return mergeSources(await getSetting('sources', null));
+    const stored = await getSetting('sources', null);
+    let sources = mergeSources(stored);
+    if (!migrationChecked && Array.isArray(stored)) {
+      migrationChecked = true;
+      const version = await getSetting('source_preset_version', 0);
+      if (version < SOURCE_PRESET_VERSION) {
+        if (stored.length > 0) {
+          const migrated = reconcileSources(sources);
+          if (migrated.changed) {
+            await setSources(migrated.sources);
+            sources = migrated.sources;
+          }
+        }
+        await setSetting('source_preset_version', SOURCE_PRESET_VERSION);
+      }
+    }
+    return sources;
   }
 
   async function setSources(sources) {
@@ -45,9 +62,64 @@ export function createStore(env) {
     return expired ? { guid, status: 'expired' } : null;
   }
 
-  async function getExpiredKeys() {
+  async function getExpiredKeys(keys = null) {
+    if (Array.isArray(keys)) {
+      const uniqueKeys = [...new Set(keys.filter(Boolean))];
+      if (uniqueKeys.length === 0) return [];
+      const placeholders = uniqueKeys.map(() => '?').join(',');
+      const { results } = await DB.prepare(`SELECT key FROM settings WHERE key IN (${placeholders})`)
+        .bind(...uniqueKeys.map((key) => `expired:${key}`))
+        .all();
+      return results.map((row) => row.key.slice('expired:'.length));
+    }
     const { results } = await DB.prepare("SELECT key FROM settings WHERE key LIKE 'expired:%'").all();
     return results.map((row) => row.key.slice('expired:'.length));
+  }
+
+  async function findItemsByKeys({ guids = [], urls = [] } = {}) {
+    const clauses = [];
+    const params = [];
+    if (guids.length > 0) {
+      clauses.push(`guid IN (${guids.map(() => '?').join(',')})`);
+      params.push(...guids);
+    }
+    if (urls.length > 0) {
+      clauses.push(`json_extract(data, '$.dedup.url') IN (${urls.map(() => '?').join(',')})`);
+      params.push(...urls);
+    }
+    if (clauses.length === 0) return [];
+    const { results } = await DB.prepare(`SELECT id, data FROM items WHERE ${clauses.join(' OR ')}`).bind(...params).all();
+    return results.map(rowToItem);
+  }
+
+  async function listRecentItems(limit = 250) {
+    const { results } = await DB.prepare('SELECT id, data FROM items ORDER BY id DESC LIMIT ?').bind(limit).all();
+    return results.map(rowToItem);
+  }
+
+  async function listNewItems(limit = 100) {
+    const { results } = await DB.prepare("SELECT id, data FROM items WHERE json_extract(data, '$.status') = 'new' ORDER BY id ASC LIMIT ?").bind(limit).all();
+    return results.map(rowToItem);
+  }
+
+  async function listUnapprovedItems(limit = 200) {
+    const { results } = await DB.prepare("SELECT id, data FROM items WHERE json_extract(data, '$.status') IN ('new', 'draft', 'failed', 'rejected') ORDER BY id DESC LIMIT ?").bind(limit).all();
+    return results.map(rowToItem);
+  }
+
+  async function listStaleItems(cutoff, limit = 100) {
+    const { results } = await DB.prepare("SELECT id, data FROM items WHERE json_extract(data, '$.status') IN ('new', 'draft', 'failed', 'rejected') AND json_extract(data, '$.createdAt') <= ? ORDER BY id ASC LIMIT ?").bind(cutoff, limit).all();
+    return results.map(rowToItem);
+  }
+
+  async function getScanLock() {
+    const row = await DB.prepare("SELECT value FROM settings WHERE key = 'scan_lock'").first();
+    if (!row) return null;
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      return null;
+    }
   }
 
   async function getItemById(id) {
@@ -88,5 +160,5 @@ export function createStore(env) {
     await DB.prepare("DELETE FROM settings WHERE key = 'scan_lock' AND json_extract(value, '$.owner') = ?").bind(owner).run();
   }
 
-  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getExpiredKeys, getItemById, createItem, updateItem, deleteItem, acquireScanLock, releaseScanLock };
+  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getExpiredKeys, findItemsByKeys, listRecentItems, listNewItems, listUnapprovedItems, listStaleItems, getScanLock, getItemById, createItem, updateItem, deleteItem, acquireScanLock, releaseScanLock };
 }

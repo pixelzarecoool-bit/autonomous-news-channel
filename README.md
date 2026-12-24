@@ -1,6 +1,6 @@
 # autonomous-news-channel / ایران لاین
 
-Autonomous Telegram news channel bot for **Iran Line (@IranLineNews)** — AI-curated Persian news about **Iran, the Middle East, the USA and Israel**, focused on war, security, politics and economy related to Iran's regional role.
+Autonomous Telegram news channel bot for **Iran Line (@IranLineNews)** — AI-curated Persian news about **Iran, the Middle East, the USA, Israel and major world conflicts**, with priority for verified Telegram tips and urgent regional reports.
 
 Runs **free** on **Cloudflare Workers** (recommended — instant webhook responses + cron scans + D1 database), **GitHub Actions** (scheduled workflows), or **Telegram Serverless** (if available on your bot).
 
@@ -11,14 +11,14 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 
 ## What it does
 
-- Scans RSS sources every 30 min (cron) and ingests forwarded posts on demand; canonical URL and story-level deduplication prevents repeat ingestion, while unapproved items older than **3 days** are removed with permanent GUID/URL tombstones
+- Processes lightweight RSS source batches every 5 min (cron) and ingests forwarded posts on demand; canonical URL and story-level deduplication prevents repeat ingestion, while unapproved items older than **3 days** are removed with permanent GUID/URL tombstones
 - Deleting a source also removes its queued items and prevents old drafts from being published; published history is preserved
 - AI rewrites each story in fluent Persian and rates **importance** against the Iran Line beat
 - **Auto-publishes** high-importance beat-matching news; everything else goes to **`/queue`** with approve/reject buttons
-- Post format: 1–3 inline emojis/flags, HTML `<b>` headline, an empty line, **one brief friendly paragraph**, another empty line, minimal `منبع: <label>` text when enabled (**no source links or buttons**), and the `@IranLineNews` signature; **photos** are included when images are found
-- Strict **admin-only** access; slash command menu; RTL-safe Persian/English text (bot interactions in English, posts in Persian); **`/ailog`** shows a detailed generation log with recent and original headlines, source attribution, provider/model, Tehran timestamps, status, importance, retries, and media type (default 5 entries)
-- Telegram-only sources via **forwarding** (text, photos and videos; permanent cooperative channel ingestion via `channel_post` is planned), or **RSS mirrors** via `/addsource`. See [source research](docs/SOURCES.md) for tested feeds and the safe draft-only rollout
-- Sources carry **priorities**: international/Middle East outlets higher, state Iranian outlets lower, tech never auto-publishes
+- Post format: standard stories use 1–3 inline emojis/flags, an HTML `<b>` headline, an empty line, **one brief friendly paragraph**, another empty line, minimal `منبع: <label>` text when enabled (**no source links or buttons**), and the `@IranLineNews` signature; urgent Telegram reports stay **one line** with a `گزارش مردمی` or `شایعه` prefix; **photos and feed-provided videos** are included when available
+- Strict **admin-only** access; a Telegram **Control Room** with inline quick actions, policy-aware source lists, status/lock details and richer queue cards; RTL-safe Persian/English text (bot interactions in English, posts in Persian); **`/ailog`** shows a detailed generation log with recent and original headlines, source attribution, provider/model, Tehran timestamps, status, importance, retries, and media type (default 5 entries)
+- Telegram sources via **forwarding** (text, photos and videos), high-priority **RSS mirrors** (`wfwitness`, `VahidOnline`), or official feeds via `/addsource`. See [source research](docs/SOURCES.md) for tested feeds and rollout cautions
+- Sources carry **priorities and review policies**: Telegram tips and the international core run first; IRNA is the single low-priority Iranian source for admin review; unknown custom mirrors start draft-only
 - **Market reports** (deterministic template, no AI needed): scheduled 5× daily at **11:30 / 14:30 / 17:30 / 20:30 / 23:30 Tehran time** — dollar, Tether, gold (18k gram), Emami coin, Bitcoin and Brent oil with **24h change %**, a fully bold 💰 title and bold ticker names, 🟢/🔴 circles plus ➖ for unchanged, Persian digits, spaced layout, **no source line**. Admin can post one instantly with **`/market`**
 
 ## Documentation
@@ -35,7 +35,7 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 1. Create a free Cloudflare account → **D1** database → run `cloudflare/schema.sql`
 2. **Workers → Create → Handler Editor** → paste `cloudflare/worker.bundle.js` → Deploy
 3. **Settings → Variables** → D1 binding `DB` + secrets: `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY`, `WEBHOOK_SETUP_KEY`, plus market keys `ARZDIGITAL_API_KEY` (free) and optionally `OILPRICEAPI_KEY` (free); optional LLM fallback: `OPENROUTER_API_KEY`
-4. **Triggers** → crons `*/30 * * * *` (news scan) and `0 8,11,14,17,20 * * *` (market reports, Tehran 11:30–23:30)
+4. **Triggers** → crons `*/5 * * * *` (lightweight news batches) and `0 8,11,14,17,20 * * *` (market reports, Tehran 11:30–23:30)
 5. Open `https://<worker-url>/register?key=<WEBHOOK_SETUP_KEY>` once (sets webhook + command menu)
 6. In Telegram: `/setup` → forward a channel post → `/autopublish on` → `/scan`
 

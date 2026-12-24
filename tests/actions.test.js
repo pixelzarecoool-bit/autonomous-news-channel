@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadState, saveState, shouldPublishDirectly } from '../actions/bot.js';
-import { DEFAULT_SOURCES } from '../tgcloud/lib/config.js';
+import { DEFAULT_SOURCES, SOURCE_PRESET_VERSION } from '../tgcloud/lib/config.js';
 
 test('shouldPublishDirectly publishes high-importance rss items only', () => {
   const base = { sourceId: 'bbc-persian', importance: 'high' };
@@ -47,4 +47,21 @@ test('saved state without sources falls back to defaults', () => {
   const loaded = loadState(file);
   assert.deepEqual(loaded.sources, DEFAULT_SOURCES);
   assert.equal(loaded.channelId, -1001);
+});
+
+test('saved legacy sources migrate to the current preset list once', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'news-state-')), 'state.json');
+  fs.writeFileSync(file, JSON.stringify({
+    sources: [{ id: 'isna', name: 'ISNA', active: true }, { id: 'custom', name: 'Custom', active: true }],
+    items: {},
+  }));
+  const loaded = loadState(file);
+  assert.equal(loaded.sourcePresetVersion, SOURCE_PRESET_VERSION);
+  assert.ok(!loaded.sources.some((source) => source.id === 'isna'));
+  assert.ok(loaded.sources.some((source) => source.id === 'wfwitness'));
+  assert.ok(loaded.sources.some((source) => source.id === 'custom'));
+  saveState(loaded, file);
+  const reloaded = loadState(file);
+  assert.equal(reloaded.sourcePresetVersion, SOURCE_PRESET_VERSION);
+  assert.deepEqual(reloaded.sources, loaded.sources);
 });

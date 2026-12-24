@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPrompt, buildPostText, approvalKeyboard, SYSTEM_PROMPT } from '../tgcloud/lib/format.js';
+import { buildPrompt, buildPostText, approvalKeyboard, adminMenuKeyboard, normalizeUrgentPost, SYSTEM_PROMPT, URGENT_SYSTEM_PROMPT } from '../tgcloud/lib/format.js';
 import { maskKey, PROVIDERS, DEFAULT_SOURCES, mergeSources } from '../tgcloud/lib/config.js';
 
 test('buildPrompt embeds title, content and source', () => {
@@ -76,6 +76,7 @@ test('system prompt enforces the importance output format', () => {
   assert.ok(SYSTEM_PROMPT.includes('IMPORTANCE: high|low'));
   assert.ok(SYSTEM_PROMPT.includes('POST:'));
   assert.ok(SYSTEM_PROMPT.includes('Do not return headline-only posts'));
+  assert.ok(SYSTEM_PROMPT.includes('Ukraine and Russia'));
 });
 
 test('buildPostText puts an empty line before the channel signature', () => {
@@ -91,4 +92,21 @@ test('default sources are well-formed rss feeds', () => {
     assert.ok(source.id && source.name);
     assert.equal(source.active, true);
   }
+});
+
+test('urgent prompt and formatter enforce a single-line Persian report', () => {
+  assert.ok(URGENT_SYSTEM_PROMPT.includes('ONE line'));
+  assert.ok(URGENT_SYSTEM_PROMPT.includes('IMPORTANCE: high'));
+  const prompt = buildPrompt({ title: 'انفجار', content: 'گزارش مردم', urgent: { type: 'report' } });
+  assert.ok(prompt.includes('Urgent report type: report'));
+  assert.equal(normalizeUrgentPost('انفجار در شهر\nمردم در محل هستند'), '🚨 <b>گزارش مردمی:</b> انفجار در شهر مردم در محل هستند');
+});
+
+test('admin menu exposes quick actions through callback commands', () => {
+  const keyboard = adminMenuKeyboard();
+  const callbacks = keyboard.inline_keyboard.flat().map((button) => button.callback_data);
+  assert.ok(callbacks.includes('menu:scan'));
+  assert.ok(callbacks.includes('menu:queue'));
+  assert.ok(callbacks.includes('menu:status'));
+  assert.ok(callbacks.includes('menu:sources'));
 });

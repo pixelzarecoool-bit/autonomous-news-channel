@@ -85,27 +85,75 @@ function withinWindow(candidate, existing, now, windowMs) {
   return Math.abs(candidateTime - existingTime) <= windowMs;
 }
 
-function tokenSet(text) {
-  const normalized = normalizeDedupText(text);
+function tokenSetFromNormalized(normalized) {
   if (!normalized) return new Set();
   const words = normalized.split(' ').filter((word) => word.length > 1 && !STOPWORDS.has(word));
   return new Set(words.length > 0 ? words : normalized.split(' ').filter(Boolean));
 }
 
-export function similarity(left, right) {
-  const a = normalizeDedupText(left);
-  const b = normalizeDedupText(right);
+function similarityNormalized(a, b) {
   if (!a || !b) return 0;
   if (a === b) return 1;
-  const leftTokens = tokenSet(a);
-  const rightTokens = tokenSet(b);
+  const leftTokens = tokenSetFromNormalized(a);
+  const rightTokens = tokenSetFromNormalized(b);
   if (leftTokens.size === 0 || rightTokens.size === 0) return 0;
   let intersection = 0;
   for (const token of leftTokens) if (rightTokens.has(token)) intersection += 1;
   return (2 * intersection) / (leftTokens.size + rightTokens.size);
 }
 
-export function findDuplicate(candidate, items, { now = Date.now(), windowMs = DEFAULT_DEDUP_WINDOW_MS } = {}) {
+export function similarity(left, right) {
+  return similarityNormalized(normalizeDedupText(left), normalizeDedupText(right));
+}
+
+function prepareDedupEntry(item) {
+  return {
+    item,
+    guid: item?.guid ? String(item.guid) : null,
+    urlKey: item?.dedup?.url || item?.raw?.dedup?.url || dedupMetadata(item).url || null,
+    title: normalizeDedupText(item?.title),
+    content: normalizeDedupText(item?.content),
+    time: itemTime(item),
+  };
+}
+
+export function createDedupIndex(items) {
+  const index = { entries: [], byGuid: new Map(), byUrl: new Map() };
+  for (const item of Array.isArray(items) ? items : []) addDedupItem(index, item);
+  return index;
+}
+
+export function addDedupItem(index, item) {
+  const entry = prepareDedupEntry(item);
+  index.entries.push(entry);
+  if (entry.guid && !index.byGuid.has(entry.guid)) index.byGuid.set(entry.guid, entry);
+  if (entry.urlKey && !index.byUrl.has(entry.urlKey)) index.byUrl.set(entry.urlKey, entry);
+  return entry;
+}
+
+export function findDuplicateIndexed(candidate, index, { now = Date.now(), windowMs = DEFAULT_DEDUP_WINDOW_MS } = {}) {
+  const candidateEntry = prepareDedupEntry(candidate);
+  if (candidateEntry.guid && index.byGuid.has(candidateEntry.guid)) return index.byGuid.get(candidateEntry.guid).item;
+  if (candidateEntry.urlKey && index.byUrl.has(candidateEntry.urlKey)) return index.byUrl.get(candidateEntry.urlKey).item;
+  const candidateTime = candidateEntry.time ?? now;
+  for (const entry of index.entries) {
+    if (entry.item === candidate) continue;
+    const existingTime = entry.time ?? candidateTime;
+    if (Math.abs(candidateTime - existingTime) > windowMs) continue;
+    const titleEqual = candidateEntry.title && entry.title && candidateEntry.title === entry.title;
+    const contentEqual = candidateEntry.content && entry.content && candidateEntry.content === entry.content;
+    if (contentEqual) return entry.item;
+    const contentScore = similarityNormalized(candidateEntry.content, entry.content);
+    if (titleEqual && (!candidateEntry.content || !entry.content || contentScore >= 0.2)) return entry.item;
+    const titleScore = similarityNormalized(candidateEntry.title, entry.title);
+    if (titleScore >= 0.88 && (!candidateEntry.content || !entry.content || contentScore >= 0.35)) return entry.item;
+    if (contentScore >= 0.9 && titleScore >= 0.25) return entry.item;
+  }
+  return null;
+}
+
+export function findDuplicate(candidate, items, { now = Date.now(), windowMs = DEFAULT_DEDUP_WINDOW_MS, index = null } = {}) {
+  if (index) return findDuplicateIndexed(candidate, index, { now, windowMs });
   if (!Array.isArray(items)) return null;
   const candidateGuid = candidate?.guid ? String(candidate.guid) : null;
   const candidateUrlKey = candidate?.dedup?.url || candidate?.raw?.dedup?.url || dedupMetadata(candidate).url;

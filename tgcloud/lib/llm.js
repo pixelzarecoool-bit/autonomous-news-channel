@@ -1,5 +1,5 @@
 import { PROVIDERS, DEFAULTS } from './config.js';
-import { buildPrompt, SYSTEM_PROMPT } from './format.js';
+import { buildPrompt, SYSTEM_PROMPT, URGENT_SYSTEM_PROMPT } from './format.js';
 
 function parseAssistantContent(raw, providerName) {
   const content = String(raw || '').trim();
@@ -46,11 +46,11 @@ async function callProvider({ fetchFn, provider, item }) {
     body: JSON.stringify({
       model,
       messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: item.urgent ? URGENT_SYSTEM_PROMPT : SYSTEM_PROMPT },
         { role: 'user', content: buildPrompt(item) },
       ],
-      temperature: 0.7,
-      max_tokens: 512,
+      temperature: item.urgent ? 0.4 : 0.7,
+      max_tokens: item.urgent ? 256 : 512,
     }),
   });
   if (!res.ok) {

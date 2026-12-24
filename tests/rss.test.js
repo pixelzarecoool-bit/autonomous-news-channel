@@ -88,6 +88,13 @@ test('extracts images from media thumbnail and enclosure tags', () => {
   assert.equal(items[1].image, 'https://e.test/pic.png');
 });
 
+test('extracts video URLs from embedded video and enclosure tags', () => {
+  const xml = `<rss version="2.0"><channel><item><title>Video</title><link>https://e.test/1</link><description><![CDATA[<p>text</p><video src="https://e.test/video.mp4?download=1"></video>]]></description></item><item><title>Enclosure</title><link>https://e.test/2</link><enclosure url="https://e.test/movie.mp4" type="video/mp4"/></item></channel></rss>`;
+  const items = parseFeed(xml);
+  assert.equal(items[0].videoUrl, 'https://e.test/video.mp4?download=1');
+  assert.equal(items[1].videoUrl, 'https://e.test/movie.mp4');
+});
+
 test('cleanUrl strips tracking parameters', () => {
   assert.equal(cleanUrl('https://www.bbc.com/persian/articles/abc?at_medium=RSS&at_campaign=rss'), 'https://www.bbc.com/persian/articles/abc');
   assert.equal(cleanUrl('https://x.test/a?utm_source=x&id=5'), 'https://x.test/a?id=5');

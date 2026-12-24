@@ -1,11 +1,13 @@
 import { parseFeed, itemGuid, cleanUrl } from '../../tgcloud/lib/rss.js';
 import { generatePost } from '../../tgcloud/lib/llm.js';
-import { approvalKeyboard } from '../../tgcloud/lib/format.js';
+import { approvalKeyboard, normalizeUrgentPost } from '../../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../../tgcloud/lib/text.js';
 import { explainError } from '../../tgcloud/lib/errors.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
 import { isStaleItem } from '../../tgcloud/lib/items.js';
-import { dedupMetadata, findDuplicate, permanentDedupKeys } from '../../tgcloud/lib/dedup.js';
+import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../../tgcloud/lib/dedup.js';
+import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItems } from '../../tgcloud/lib/sourcePolicy.js';
+import { fetchWithTimeout } from '../../tgcloud/lib/http.js';
 import { publishItem } from './publisher.js';
 import { resolveChannelUsername } from './channel.js';
 
@@ -65,9 +67,9 @@ export async function cleanupInactiveSourceItems(store, knownSourceIds) {
 }
 
 async function resolveImage(item) {
-  if (item.imageUrl || !item.url) return;
+  if (item.imageUrl || item.videoUrl || !item.url) return;
   try {
-    const res = await fetch(item.url);
+    const res = await fetchWithTimeout(fetch, item.url, {}, DEFAULTS.fetchTimeoutMs);
     if (!res.ok) return;
     const html = await res.text();
     const patterns = [
@@ -83,20 +85,27 @@ async function resolveImage(item) {
       }
     }
   } catch (e) {
-    console.warn('og:image lookup failed', { url: item.url, error: e.message });
+    console.warn('og:image lookup failed', { error: e.message });
   }
 }
 
-export function shouldPublishDirectly({ item, autoPublish, channelId }) {
-  return Boolean(autoPublish && channelId && item.sourceId !== 'forward' && item.importance === 'high');
+export function shouldPublishDirectly({ item, autoPublish, channelId, source = null }) {
+  return shouldAutoPublish({ item, source, autoPublish, channelId });
 }
 
-export async function processItem(store, tg, env, item) {
+export async function processItem(store, tg, env, item, options = {}) {
   if (item.status !== 'new') return 'skipped';
-  if (item.sourceId !== 'forward') {
-    const sources = await store.getSources();
-    if (!sources.some((source) => source.id === item.sourceId && source.active !== false)) return 'skipped';
+  const sources = options.sources || await store.getSources();
+  const source = item.sourceId === 'forward' ? null : sources.find((entry) => entry.id === item.sourceId && entry.active !== false);
+  if (item.sourceId !== 'forward' && !source) return 'skipped';
+  const triage = triageItem(item, source || {});
+  if (triage.skip) {
+    item.status = 'rejected';
+    item.error = `Skipped by source triage: ${triage.reason}`;
+    await store.updateItem(item);
+    return 'discarded';
   }
+  if (triage.urgent && !item.urgent) item.urgent = triage.urgent;
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
@@ -104,18 +113,33 @@ export async function processItem(store, tg, env, item) {
   }
   try {
     const { text, importance, provider, model } = await generatePost({
-      fetchFn: (url, opts) => fetch(url, opts),
+      fetchFn: (url, opts) => fetchWithTimeout(fetch, url, opts, DEFAULTS.fetchTimeoutMs),
       providers,
-      item: { title: item.title, content: item.content, url: item.url, sourceName: item.sourceName, sourceProfile: item.sourceProfile },
+      item: {
+        title: item.title,
+        content: item.content,
+        url: item.url,
+        sourceName: source?.name || item.sourceName,
+        sourceProfile: source?.profile || item.sourceProfile,
+        urgent: item.urgent,
+      },
     });
-    item.post = normalizePost(text);
-    item.importance = importance;
+    item.post = item.urgent ? normalizeUrgentPost(text, item.urgent.type) : normalizePost(text);
+    item.importance = item.urgent ? 'high' : importance;
     item.ai = { provider, model, generatedAt: new Date().toISOString() };
     item.error = null;
-    await resolveImage(item);
+    if (!options.scheduled && !item.imageUrl && !item.videoUrl && source?.allowArticleImageLookup !== false) {
+      await resolveImage(item);
+    }
+    if (shouldDiscardForPolicy(item, source || {})) {
+      item.status = 'rejected';
+      item.error = 'Low importance for this source';
+      await store.updateItem(item);
+      return 'discarded';
+    }
     const channelId = await store.getSetting('channel_id', null);
     const autoPublish = await store.getSetting('auto_publish', DEFAULTS.autoPublish);
-    if (shouldPublishDirectly({ item, autoPublish, channelId })) {
+    if (shouldPublishDirectly({ item, autoPublish, channelId, source })) {
       const channelUsername = await resolveChannelUsername(store, tg, channelId);
       const includeSource = await store.getSetting('show_source', true);
       await publishItem(env, tg, channelId, item, channelUsername, includeSource);
@@ -123,8 +147,10 @@ export async function processItem(store, tg, env, item) {
       item.publishedAt = new Date().toISOString();
     } else {
       item.status = 'draft';
-      const reason = item.sourceId === 'forward' ? 'Your forward' : `Importance: ${importance}`;
-      await notifyAdmins(store, tg, `📝 New draft #${item.id} (${reason})\n\n${item.post}`, approvalKeyboard(item.id));
+      if (!options.scheduled) {
+        const reason = item.sourceId === 'forward' ? 'Your forward' : `Importance: ${item.importance}`;
+        await notifyAdmins(store, tg, `📝 New draft #${item.id} (${reason})\n\n${item.post}`, approvalKeyboard(item.id));
+      }
     }
   } catch (e) {
     if (e.rateLimited || String(e.message).includes('HTTP 429')) {
@@ -142,9 +168,11 @@ export async function processItem(store, tg, env, item) {
   return 'done';
 }
 
-export async function cleanupStaleItems(store, now = Date.now()) {
-  const items = await store.listItems();
-  const stale = items.filter((item) => isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs));
+export async function cleanupStaleItems(store, now = Date.now(), limit = 100) {
+  const cutoff = new Date(now - DEFAULTS.staleItemMaxAgeMs).toISOString();
+  const stale = typeof store.listStaleItems === 'function'
+    ? await store.listStaleItems(cutoff, limit)
+    : (await store.listItems()).filter((item) => isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs)).slice(0, limit);
   let cleaned = 0;
   for (const item of stale) {
     await removeItem(store, item);
@@ -153,32 +181,14 @@ export async function cleanupStaleItems(store, now = Date.now()) {
   return cleaned;
 }
 
-async function scanUnlocked(store, tg, env) {
-  let cleaned = 0;
-  try {
-    cleaned = await cleanupStaleItems(store);
-  } catch (e) {
-    console.error('stale item cleanup failed', { error: e.message });
-  }
-  const allSources = await store.getSources();
-  const knownSourceIds = new Set(allSources.map((source) => source.id));
-  let inactiveCleaned = 0;
-  try {
-    inactiveCleaned = await cleanupInactiveSourceItems(store, knownSourceIds);
-  } catch (e) {
-    console.error('inactive source cleanup failed', { error: e.message });
-  }
-  const sources = allSources.filter((source) => source.type === 'rss' && source.active !== false);
-  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, inactiveCleaned, duplicates: 0, errors: [] };
-  const existingItems = await store.listItems();
-  const expiredKeys = new Set(typeof store.getExpiredKeys === 'function' ? await store.getExpiredKeys() : []);
-  const now = Date.now();
+async function collectCandidates(sources, { scheduled, stats }) {
+  const collected = [];
   for (const source of sources) {
     try {
-      const res = await fetch(source.url);
+      const res = await fetchWithTimeout(fetch, source.url, {}, DEFAULTS.fetchTimeoutMs);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const xml = await res.text();
-      const feedItems = parseFeed(xml, { limit: DEFAULTS.feedItemLimit });
+      const feedItems = parseFeed(xml, { limit: scheduled ? DEFAULTS.scheduledFeedItemLimit : DEFAULTS.feedItemLimit });
       stats.fetched += feedItems.length;
       for (const feedItem of feedItems) {
         const candidate = {
@@ -191,80 +201,170 @@ async function scanUnlocked(store, tg, env) {
           url: cleanUrl(feedItem.link),
           content: feedItem.content || '',
           imageUrl: feedItem.image || null,
+          videoUrl: feedItem.videoUrl || null,
+          mediaPolicy: source.mediaPolicy || 'auto',
           feedPublishedAt: feedItem.published || null,
           status: 'new',
           retries: 0,
           createdAt: new Date().toISOString(),
         };
         candidate.dedup = dedupMetadata(candidate);
-        const permanentKeys = permanentDedupKeys(candidate);
-        if (permanentKeys.some((key) => expiredKeys.has(key))) {
-          stats.duplicates += 1;
-          continue;
+        const triage = triageItem(candidate, source);
+        if (triage.urgent) candidate.urgent = triage.urgent;
+        if (triage.skip) {
+          candidate.status = 'rejected';
+          candidate.error = `Skipped by source triage: ${triage.reason}`;
         }
-        const duplicate = findDuplicate(candidate, existingItems, { now, windowMs: DEFAULTS.storyDedupWindowMs });
-        if (duplicate) {
-          stats.duplicates += 1;
-          for (const key of permanentKeys) {
-            expiredKeys.add(key);
-            await store.setSetting(`expired:${key}`, true);
-          }
-          continue;
-        }
-        const created = await store.createItem(candidate);
-        existingItems.push(created);
-        stats.inserted += 1;
+        collected.push({ candidate, triage });
       }
     } catch (e) {
       stats.errors.push(`${source.name || source.url}: ${e.message}`);
-      console.error('feed fetch failed', { source: source.url, error: e.message });
+      console.error('feed fetch failed', { source: source.name || source.url, error: e.message });
     }
   }
-  const activeSourceIds = new Set(sources.map((source) => source.id));
-  const pending = (await store.listItems())
-    .filter((item) => item.status === 'new' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId)))
-    .sort((a, b) => a.id - b.id)
-    .slice(0, DEFAULTS.pendingPerScan);
+  return collected;
+}
+
+async function createDedupContext(store, collected, { scheduled = false } = {}) {
+  const keys = collected.flatMap(({ candidate }) => permanentDedupKeys(candidate));
+  const guids = collected.map(({ candidate }) => candidate.guid).filter(Boolean);
+  const urls = collected.map(({ candidate }) => candidate.dedup?.url).filter(Boolean);
+  let exactItems;
+  let recentItems;
+  let expiredKeys;
+  if (typeof store.findItemsByKeys === 'function' && typeof store.listRecentItems === 'function') {
+    exactItems = await store.findItemsByKeys({ guids, urls });
+    recentItems = await store.listRecentItems(scheduled ? 100 : DEFAULTS.recentDedupLimit);
+    expiredKeys = new Set(await store.getExpiredKeys(keys));
+  } else {
+    const allItems = await store.listItems();
+    exactItems = allItems;
+    recentItems = allItems;
+    expiredKeys = new Set(await store.getExpiredKeys());
+  }
+  const uniqueItems = new Map();
+  for (const item of [...exactItems, ...recentItems]) uniqueItems.set(item.id ?? item.guid, item);
+  return { index: createDedupIndex([...uniqueItems.values()]), expiredKeys };
+}
+
+async function scanUnlocked(store, tg, env, options = {}) {
+  const scheduled = Boolean(options.scheduled);
+  const now = Date.now();
+  const cleaned = await cleanupStaleItems(store, now, scheduled ? 25 : 100);
+  const allSources = await store.getSources();
+  const knownSourceIds = new Set(allSources.filter((source) => source.active !== false).map((source) => source.id));
+  let inactiveCleaned = 0;
+  if (typeof store.listUnapprovedItems === 'function') {
+    const unapproved = await store.listUnapprovedItems(scheduled ? 50 : 200);
+    for (const item of unapproved) {
+      if (item.sourceId === 'forward' || knownSourceIds.has(item.sourceId) || item.status === 'published') continue;
+      await removeItem(store, item);
+      inactiveCleaned += 1;
+    }
+  } else {
+    inactiveCleaned = await cleanupInactiveSourceItems(store, knownSourceIds);
+  }
+  const stats = {
+    time: new Date().toISOString(),
+    mode: scheduled ? 'scheduled' : 'manual',
+    fetched: 0,
+    inserted: 0,
+    processed: 0,
+    published: 0,
+    drafts: 0,
+    discarded: 0,
+    triageSkipped: 0,
+    cleaned,
+    inactiveCleaned,
+    duplicates: 0,
+    errors: [],
+  };
+  const active = allSources.filter((source) => source.type === 'rss' && source.active !== false);
+  const cursor = await store.getSetting('scan_source_cursor', 0);
+  const selection = selectSourceBatch(active, { cursor, limit: scheduled ? DEFAULTS.scheduledSourcesPerScan : DEFAULTS.sourcesPerScan });
+  if (active.length > 0) await store.setSetting('scan_source_cursor', selection.nextCursor);
+  stats.sources = selection.sources.map((source) => source.id);
+  stats.nextCursor = selection.nextCursor;
+  const collected = await collectCandidates(selection.sources, { scheduled, stats });
+  const { index, expiredKeys } = await createDedupContext(store, collected, { scheduled });
+  for (const { candidate, triage } of collected) {
+    const permanentKeys = permanentDedupKeys(candidate);
+    if (permanentKeys.some((key) => expiredKeys.has(key))) {
+      stats.duplicates += 1;
+      continue;
+    }
+    const duplicate = findDuplicate(candidate, null, { now, index });
+    if (duplicate) {
+      stats.duplicates += 1;
+      for (const key of permanentKeys) {
+        expiredKeys.add(key);
+        await store.setSetting(`expired:${key}`, true);
+      }
+      continue;
+    }
+    try {
+      const created = await store.createItem(candidate);
+      addDedupItem(index, created);
+      stats.inserted += 1;
+      if (triage.skip || candidate.status === 'rejected') stats.triageSkipped += 1;
+    } catch (e) {
+      stats.duplicates += 1;
+      stats.errors.push(`${candidate.sourceName || candidate.sourceId}: ${e.message}`);
+    }
+  }
+  const activeSourceIds = new Set(active.map((source) => source.id));
+  const pendingItems = typeof store.listNewItems === 'function'
+    ? await store.listNewItems(scheduled ? 50 : 100)
+    : (await store.listItems()).filter((item) => item.status === 'new');
+  const pending = selectPendingItems(
+    pendingItems.filter((item) => item.status === 'new' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId))),
+    allSources,
+    { limit: scheduled ? DEFAULTS.scheduledPendingPerScan : DEFAULTS.pendingPerScan },
+  );
   for (let index = 0; index < pending.length; index += 1) {
     const item = pending[index];
-    if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
-    const result = await processItem(store, tg, env, item);
+    if (index > 0 && !scheduled) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
+    const result = await processItem(store, tg, env, item, { scheduled, sources: allSources });
     if (result === 'rate_limited') {
       stats.rateLimited = true;
       break;
     }
     if (item.status !== 'new') stats.processed += 1;
+    if (item.status === 'published') stats.published += 1;
+    if (item.status === 'draft') stats.drafts += 1;
+    if (result === 'discarded') stats.discarded += 1;
   }
   const notices = [];
   if (stats.cleaned > 0) notices.push(`🧹 Removed ${stats.cleaned} stale item(s) older than 3 days.`);
   if (stats.inactiveCleaned > 0) notices.push(`🗑 Removed ${stats.inactiveCleaned} item(s) from inactive sources.`);
   if (stats.duplicates > 0) notices.push(`🧩 Skipped ${stats.duplicates} duplicate(s).`);
+  if (stats.triageSkipped > 0) notices.push(`🎯 Skipped ${stats.triageSkipped} item(s) by source triage.`);
   if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
   for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
   for (const item of pending) {
     if (item.status === 'failed') notices.push(`❌ Item #${item.id}: ${item.error} — ${explainError(item.error)}`);
   }
-  if (notices.length > 0) {
-    await notifyAdmins(store, tg, `📊 Scan report — ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates\n\n${notices.join('\n')}`);
-  }
-
   await store.setSetting('last_scan', stats);
+  if (!scheduled && notices.length > 0) {
+    await notifyAdmins(store, tg, `📊 Scan batch — ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates\n\n${notices.join('\n')}`);
+  }
   return stats;
 }
 
-export async function scan(store, tg, env) {
-  if (typeof store.acquireScanLock !== 'function') return scanUnlocked(store, tg, env);
+export async function scan(store, tg, env, options = {}) {
+  const scheduled = Boolean(options.scheduled);
+  if (typeof store.acquireScanLock !== 'function') return scanUnlocked(store, tg, env, options);
   const owner = await store.acquireScanLock();
   if (!owner) {
-    return { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned: 0, inactiveCleaned: 0, duplicates: 0, errors: [], skipped: true };
+    return { time: new Date().toISOString(), mode: scheduled ? 'scheduled' : 'manual', fetched: 0, inserted: 0, processed: 0, cleaned: 0, inactiveCleaned: 0, duplicates: 0, errors: [], skipped: true };
   }
   try {
-    return await scanUnlocked(store, tg, env);
+    return await scanUnlocked(store, tg, env, options);
   } finally {
     try {
       await store.releaseScanLock(owner);
     } catch (e) {
-      console.warn('scan lock release failed', { error: e.message });
+      console.warn('release scan lock failed', { error: e.message });
     }
   }
 }
