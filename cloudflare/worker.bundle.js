@@ -104,16 +104,18 @@ function shouldAutoPublish({ item, source = null, autoPublish, channelId }) {
 }
 function selectSourceBatch(sources, { cursor = 0, limit = 3 } = {}) {
   const sorted = [...Array.isArray(sources) ? sources : []].map((source) => normalizeSourcePolicy(source)).sort((a, b) => b.priority - a.priority || String(a.id).localeCompare(String(b.id)));
+  if (limit <= 0) return { sources: [], nextCursor: 0 };
   if (sorted.length <= limit) return { sources: sorted, nextCursor: 0 };
-  const primaryCount = Math.min(2, limit);
+  const primaryCount = limit <= 1 ? 0 : Math.min(2, limit - 1);
   const primary = sorted.slice(0, primaryCount);
   const rotating = sorted.slice(primaryCount);
+  const rotatingCount = limit - primary.length;
   const batch = [...primary];
-  const start = Number.isInteger(cursor) ? Math.abs(cursor) % rotating.length : 0;
-  for (let index = 0; index < limit - primary.length; index += 1) {
+  const start = Number.isInteger(cursor) && rotating.length > 0 ? Math.abs(cursor) % rotating.length : 0;
+  for (let index = 0; index < rotatingCount; index += 1) {
     batch.push(rotating[(start + index) % rotating.length]);
   }
-  return { sources: batch, nextCursor: (start + limit - primary.length) % rotating.length };
+  return { sources: batch, nextCursor: rotating.length === 0 ? 0 : (start + rotatingCount) % rotating.length };
 }
 function selectPendingItems(items, sources, { limit = 5 } = {}) {
   const sourceMap = new Map((Array.isArray(sources) ? sources : []).map((source) => [source.id, normalizeSourcePolicy(source)]));
@@ -293,21 +295,65 @@ function findDefaultSource(url) {
   const normalized = String(url || "").replace(/\/+$/, "");
   return DEFAULT_SOURCES.find((source) => source.url.replace(/\/+$/, "") === normalized) || null;
 }
-var SOURCE_PRESET_VERSION = 1;
+var SOURCE_PRESET_VERSION = 2;
 var RETIRED_SOURCE_IDS = /* @__PURE__ */ new Set(["isna", "hamshahri", "tabnak", "zoomit"]);
+function sourceUrlKey(url) {
+  return String(url || "").replace(/\/+$/, "").toLowerCase();
+}
+function canonicalize(value) {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonicalize(value[key])]));
+  }
+  return value;
+}
+function applySourcePreset(existing, preset) {
+  if (!existing || !preset) return existing;
+  return {
+    ...existing,
+    ...preset,
+    id: existing.id,
+    name: existing.name || preset.name,
+    active: existing.active !== false
+  };
+}
 function reconcileSources(stored) {
   if (!Array.isArray(stored) || stored.length === 0) {
     return { sources: Array.isArray(stored) ? [...stored] : [], changed: false };
   }
-  const sources = stored.filter((source) => !RETIRED_SOURCE_IDS.has(source.id));
-  let changed = sources.length !== stored.length;
+  const sources = [];
+  const seenIds = /* @__PURE__ */ new Set();
+  const seenUrls = /* @__PURE__ */ new Set();
+  for (const source of stored) {
+    if (RETIRED_SOURCE_IDS.has(source.id)) continue;
+    const urlKey = sourceUrlKey(source.url);
+    if (seenIds.has(source.id) || urlKey && seenUrls.has(urlKey)) continue;
+    seenIds.add(source.id);
+    if (urlKey) seenUrls.add(urlKey);
+    sources.push({ ...source });
+  }
   for (const preset of DEFAULT_SOURCES) {
-    if (!sources.some((source) => source.id === preset.id)) {
+    const presetUrl = sourceUrlKey(preset.url);
+    const index = sources.findIndex((source) => source.id === preset.id || sourceUrlKey(source.url) === presetUrl);
+    if (index >= 0) {
+      sources[index] = applySourcePreset(sources[index], preset);
+    } else {
       sources.push({ ...preset });
-      changed = true;
+      seenIds.add(preset.id);
+      seenUrls.add(presetUrl);
     }
   }
-  return { sources, changed };
+  const deduped = [];
+  const ids = /* @__PURE__ */ new Set();
+  const urls = /* @__PURE__ */ new Set();
+  for (const source of sources) {
+    const urlKey = sourceUrlKey(source.url);
+    if (ids.has(source.id) || urlKey && urls.has(urlKey)) continue;
+    ids.add(source.id);
+    if (urlKey) urls.add(urlKey);
+    deduped.push(source);
+  }
+  return { sources: deduped, changed: JSON.stringify(canonicalize(deduped)) !== JSON.stringify(canonicalize(stored)) };
 }
 var DEFAULTS = {
   autoPublish: false,
@@ -315,7 +361,7 @@ var DEFAULTS = {
   pendingPerScan: 5,
   scheduledPendingPerScan: 1,
   sourcesPerScan: 3,
-  scheduledSourcesPerScan: 2,
+  scheduledSourcesPerScan: 3,
   feedItemLimit: 10,
   scheduledFeedItemLimit: 3,
   scanCron: "*/5 * * * *",
@@ -1812,13 +1858,15 @@ Next: forward a post from your channel to set it, then /autopublish on`);
     const lock = typeof store.getScanLock === "function" ? await store.getScanLock() : null;
     const lockSeconds = lock?.expiresAt ? Math.max(0, Math.ceil((lock.expiresAt - Date.now()) / 1e3)) : null;
     const topSources = [...sources].sort((a, b) => (b.priority || 50) - (a.priority || 50)).slice(0, 3).map((source) => `${source.name} (P${source.priority || 50})`).join(", ");
+    const lastError = last?.errors?.[0] ? `
+Last error: ${String(last.errors[0]).slice(0, 180)}` : "";
     return reply(tg, message.chat.id, `\u{1F4CA} Iran Line Control Room
 
 Destination: ${channelId ?? "\u274C not set"} | Auto-publish: ${autoPublish ? "\u2705 on" : "\u23F8 off"}
 Sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
 Top priority: ${topSources || "none"}
 New: ${count("new")} | Drafts: ${count("draft")} | Published: ${count("published")}
-Last scan: ${last ? `${last.time} | ${last.mode || "manual"} | ${last.inserted} new | ${last.errors?.length || 0} errors${last.sources?.length ? ` | ${last.sources.join(", ")}` : ""}` : "not run yet"}
+Last scan: ${last ? `${last.time} | ${last.mode || "manual"} | ${last.inserted} new | ${last.errors?.length || 0} errors${last.sources?.length ? ` | ${last.sources.join(", ")}` : ""}` : "not run yet"}${lastError}
 Scan lock: ${lockSeconds === null ? "none" : `${lockSeconds}s remaining`}`, { reply_markup: adminMenuKeyboard() });
   }
   const origin = message.forward_origin;
@@ -1913,10 +1961,13 @@ Usage: /source <on|off>`);
         const preset = findDefaultSource(url);
         const existing = sources.find((source2) => source2.url === url || preset && source2.id === preset.id);
         if (existing) {
-          if (existing.active === false) {
-            existing.active = true;
+          const wasActive = existing.active !== false;
+          const updated = preset ? applySourcePreset(existing, preset) : { ...existing };
+          updated.active = true;
+          if (!wasActive || JSON.stringify(updated) !== JSON.stringify(existing)) {
+            sources[sources.indexOf(existing)] = updated;
             await store.setSources(sources);
-            return reply(tg, message.chat.id, `\u2705 Source re-enabled: ${existing.name}`);
+            return reply(tg, message.chat.id, `${wasActive ? "\u2705 Source policy updated" : "\u2705 Source re-enabled"}: ${updated.name}`);
           }
           return reply(tg, message.chat.id, "This source was already added.");
         }

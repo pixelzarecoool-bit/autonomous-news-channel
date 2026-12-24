@@ -163,22 +163,69 @@ export function findDefaultSource(url) {
   return DEFAULT_SOURCES.find((source) => source.url.replace(/\/+$/, '') === normalized) || null;
 }
 
-export const SOURCE_PRESET_VERSION = 1;
+export const SOURCE_PRESET_VERSION = 2;
 const RETIRED_SOURCE_IDS = new Set(['isna', 'hamshahri', 'tabnak', 'zoomit']);
+
+function sourceUrlKey(url) {
+  return String(url || '').replace(/\/+$/, '').toLowerCase();
+}
+
+function canonicalize(value) {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonicalize(value[key])]));
+  }
+  return value;
+}
+
+export function applySourcePreset(existing, preset) {
+  if (!existing || !preset) return existing;
+  return {
+    ...existing,
+    ...preset,
+    id: existing.id,
+    name: existing.name || preset.name,
+    active: existing.active !== false,
+  };
+}
 
 export function reconcileSources(stored) {
   if (!Array.isArray(stored) || stored.length === 0) {
     return { sources: Array.isArray(stored) ? [...stored] : [], changed: false };
   }
-  const sources = stored.filter((source) => !RETIRED_SOURCE_IDS.has(source.id));
-  let changed = sources.length !== stored.length;
+  const sources = [];
+  const seenIds = new Set();
+  const seenUrls = new Set();
+  for (const source of stored) {
+    if (RETIRED_SOURCE_IDS.has(source.id)) continue;
+    const urlKey = sourceUrlKey(source.url);
+    if (seenIds.has(source.id) || (urlKey && seenUrls.has(urlKey))) continue;
+    seenIds.add(source.id);
+    if (urlKey) seenUrls.add(urlKey);
+    sources.push({ ...source });
+  }
   for (const preset of DEFAULT_SOURCES) {
-    if (!sources.some((source) => source.id === preset.id)) {
+    const presetUrl = sourceUrlKey(preset.url);
+    const index = sources.findIndex((source) => source.id === preset.id || sourceUrlKey(source.url) === presetUrl);
+    if (index >= 0) {
+      sources[index] = applySourcePreset(sources[index], preset);
+    } else {
       sources.push({ ...preset });
-      changed = true;
+      seenIds.add(preset.id);
+      seenUrls.add(presetUrl);
     }
   }
-  return { sources, changed };
+  const deduped = [];
+  const ids = new Set();
+  const urls = new Set();
+  for (const source of sources) {
+    const urlKey = sourceUrlKey(source.url);
+    if (ids.has(source.id) || (urlKey && urls.has(urlKey))) continue;
+    ids.add(source.id);
+    if (urlKey) urls.add(urlKey);
+    deduped.push(source);
+  }
+  return { sources: deduped, changed: JSON.stringify(canonicalize(deduped)) !== JSON.stringify(canonicalize(stored)) };
 }
 
 export const DEFAULTS = {
@@ -187,7 +234,7 @@ export const DEFAULTS = {
   pendingPerScan: 5,
   scheduledPendingPerScan: 1,
   sourcesPerScan: 3,
-  scheduledSourcesPerScan: 2,
+  scheduledSourcesPerScan: 3,
   feedItemLimit: 10,
   scheduledFeedItemLimit: 3,
   scanCron: '*/5 * * * *',

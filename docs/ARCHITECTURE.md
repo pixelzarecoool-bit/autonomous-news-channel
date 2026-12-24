@@ -32,7 +32,7 @@ Telegram → POST https://<worker-url>/  → worker.fetch
 ```
 worker.scheduled → processor.scan({ scheduled: true })
   0. acquire a short-lived scan lock; bounded stale/inactive cleanup with GUID/URL tombstones
-  1. select 2 priority-aware sources round-robin; fetch with timeout and parse at most 3 items/source
+  1. select 3 priority-aware sources per batch: keep the two highest-priority sources and rotate one additional source so every feed is eventually scanned
   2. batch exact GUID/URL lookups in D1; load only a bounded recent-item window for fuzzy dedup
   3. apply source triage and urgent-report detection before creating items
   4. take up to 1 priority-sorted pending item → processItem:

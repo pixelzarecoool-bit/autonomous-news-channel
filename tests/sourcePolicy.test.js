@@ -39,12 +39,12 @@ test('source migration adds presets and retires old Iranian feeds without touchi
   }
   assert.equal(reconcileSources(migrated.sources).changed, false);
   assert.deepEqual(reconcileSources([]), { sources: [], changed: false });
-  assert.equal(SOURCE_PRESET_VERSION, 1);
+  assert.equal(SOURCE_PRESET_VERSION, 2);
 });
 
 test('scheduled scan defaults stay within lightweight batch limits', () => {
   assert.equal(DEFAULTS.scanCron, '*/5 * * * *');
-  assert.equal(DEFAULTS.scheduledSourcesPerScan, 2);
+  assert.equal(DEFAULTS.scheduledSourcesPerScan, 3);
   assert.equal(DEFAULTS.scheduledFeedItemLimit, 3);
   assert.equal(DEFAULTS.scheduledPendingPerScan, 1);
 });
@@ -86,6 +86,42 @@ test('source batches and pending queues honor priority and per-source limits', (
     { id: 4, sourceId: 'mid' },
   ], [{ id: 'high', priority: 100, maxPerScan: 1 }, { id: 'mid', priority: 50 }, { id: 'low', priority: 10 }], { limit: 3 });
   assert.deepEqual(pending.map((item) => item.id), [2, 4, 1]);
+});
+
+test('source batches advance the rotating cursor instead of starving other feeds', () => {
+  const sources = [
+    { id: 'high', priority: 100 },
+    { id: 'mid', priority: 50 },
+    { id: 'other', priority: 40 },
+    { id: 'low', priority: 10 },
+  ];
+  const first = selectSourceBatch(sources, { cursor: 0, limit: 2 });
+  const second = selectSourceBatch(sources, { cursor: first.nextCursor, limit: 2 });
+  const third = selectSourceBatch(sources, { cursor: second.nextCursor, limit: 2 });
+  assert.deepEqual(first.sources.map((source) => source.id), ['high', 'mid']);
+  assert.deepEqual(second.sources.map((source) => source.id), ['high', 'other']);
+  assert.deepEqual(third.sources.map((source) => source.id), ['high', 'low']);
+  assert.notEqual(first.nextCursor, second.nextCursor);
+});
+
+test('source reconciliation merges duplicate preset URLs and refreshes stale policies', () => {
+  const migrated = reconcileSources([
+    {
+      id: 'manual-wfwitness',
+      type: 'rss',
+      url: 'https://rss.wudifeixue.com/telegram/channel/wfwitness',
+      name: 'wfwitness',
+      active: true,
+      priority: 50,
+      reviewMode: 'draft_only',
+    },
+  ]);
+  const matching = migrated.sources.filter((source) => source.url.includes('wfwitness'));
+  assert.equal(matching.length, 1);
+  assert.equal(matching[0].id, 'manual-wfwitness');
+  assert.equal(matching[0].priority, 100);
+  assert.equal(matching[0].reviewMode, 'auto_important');
+  assert.equal(matching[0].urgentReports, true);
 });
 
 test('urgent formatter keeps one line and preserves uncertainty', () => {
