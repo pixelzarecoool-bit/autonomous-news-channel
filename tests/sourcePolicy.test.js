@@ -1,0 +1,78 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DEFAULTS, DEFAULT_SOURCES } from '../tgcloud/lib/config.js';
+import {
+  classifyUrgentReport,
+  selectPendingItems,
+  selectSourceBatch,
+  shouldAutoPublish,
+  triageItem,
+} from '../tgcloud/lib/sourcePolicy.js';
+import { normalizeUrgentPost } from '../tgcloud/lib/format.js';
+
+const telegramSource = { id: 'telegram', urgentReports: true, reviewMode: 'auto_important', priority: 100 };
+const selectiveSource = { id: 'selective', urgentReports: true, requireBeatKeywords: true, reviewMode: 'important_only', priority: 90, maxPerScan: 1 };
+
+test('default sources prioritize Telegram and retain one low-priority Iranian feed', () => {
+  const wf = DEFAULT_SOURCES.find((source) => source.id === 'wfwitness');
+  const vahid = DEFAULT_SOURCES.find((source) => source.id === 'vahidonline');
+  assert.ok(wf.priority > 90);
+  assert.equal(wf.urgentReports, true);
+  assert.ok(vahid.priority < wf.priority);
+  assert.equal(vahid.reviewMode, 'important_only');
+  const iranianSources = DEFAULT_SOURCES.filter((source) => ['irna', 'isna', 'hamshahri', 'tabnak'].includes(source.id));
+  assert.deepEqual(iranianSources.map((source) => source.id), ['irna']);
+  assert.equal(iranianSources[0].reviewMode, 'admin_review');
+  assert.ok(iranianSources[0].priority < 50);
+});
+
+test('scheduled scan defaults stay within lightweight batch limits', () => {
+  assert.equal(DEFAULTS.scanCron, '*/5 * * * *');
+  assert.equal(DEFAULTS.scheduledSourcesPerScan, 2);
+  assert.equal(DEFAULTS.scheduledFeedItemLimit, 3);
+  assert.equal(DEFAULTS.scheduledPendingPerScan, 1);
+});
+
+test('urgent classifier catches short Persian incident reports without a report keyword', () => {
+  const item = { content: 'انفجار شدید در شهر مرزی؛ مردم در محل هستند' };
+  assert.deepEqual(classifyUrgentReport(item, telegramSource), { type: 'report' });
+  assert.deepEqual(classifyUrgentReport({ content: 'شایعه انفجار در جزیره؛ حاکی از حمله است' }, telegramSource), { type: 'rumor' });
+  assert.equal(classifyUrgentReport({ content: 'یک خبر عادی درباره فناوری' }, telegramSource), null);
+  assert.equal(classifyUrgentReport({ content: 'انفجار\n' + 'متن طولانی\n'.repeat(20) }, telegramSource), null);
+});
+
+test('source triage filters unrelated high-volume posts but preserves urgent reports', () => {
+  assert.equal(triageItem({ content: 'معرفی گوشی جدید' }, selectiveSource).skip, true);
+  assert.equal(triageItem({ content: 'انفجار در تهران' }, selectiveSource).skip, false);
+  assert.equal(triageItem({ content: 'تحولات ایران و خاورمیانه' }, selectiveSource).skip, false);
+});
+
+test('urgent reports auto-publish only for sources that allow it', () => {
+  const item = { sourceId: 'telegram', importance: 'high', urgent: { type: 'report' } };
+  assert.equal(shouldAutoPublish({ item, source: telegramSource, autoPublish: true, channelId: -1 }), true);
+  assert.equal(shouldAutoPublish({ item, source: telegramSource, autoPublish: false, channelId: -1 }), false);
+  assert.equal(shouldAutoPublish({ item, source: { reviewMode: 'admin_review' }, autoPublish: true, channelId: -1 }), false);
+});
+
+test('source batches and pending queues honor priority and per-source limits', () => {
+  const sources = [
+    { id: 'low', priority: 10 },
+    { id: 'high', priority: 100 },
+    { id: 'mid', priority: 50 },
+    { id: 'other', priority: 40 },
+  ];
+  const batch = selectSourceBatch(sources, { cursor: 0, limit: 3 });
+  assert.deepEqual(batch.sources.slice(0, 2).map((source) => source.id), ['high', 'mid']);
+  const pending = selectPendingItems([
+    { id: 1, sourceId: 'low' },
+    { id: 2, sourceId: 'high' },
+    { id: 3, sourceId: 'high' },
+    { id: 4, sourceId: 'mid' },
+  ], [{ id: 'high', priority: 100, maxPerScan: 1 }, { id: 'mid', priority: 50 }, { id: 'low', priority: 10 }], { limit: 3 });
+  assert.deepEqual(pending.map((item) => item.id), [2, 4, 1]);
+});
+
+test('urgent formatter keeps one line and preserves uncertainty', () => {
+  assert.equal(normalizeUrgentPost('انفجار در شهر\nمردم در محل هستند', 'report'), '🚨 <b>گزارش مردمی:</b> انفجار در شهر مردم در محل هستند');
+  assert.equal(normalizeUrgentPost('شایعه حمله در جزیره', 'rumor'), 'شایعه حمله در جزیره');
+});

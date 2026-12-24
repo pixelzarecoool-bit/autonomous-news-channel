@@ -19,7 +19,7 @@ npm test
 
 Runs `node --test` over `tests/`. Pure shared libs live in `tgcloud/lib/` and must stay free of runtime SDK imports so tests and all runtimes can use them. Add tests for every change to those libs. Deduplication tests cover canonical URLs, Persian normalization, story similarity, tombstones, and scan-level duplicate/inactive-source handling.
 
-Scans automatically delete unapproved `new`, `draft`, `failed`, and `rejected` items older than **three days**. Published items are preserved, and permanent `expired:<guid>` plus canonical URL tombstones prevent deleted stories from being ingested again; no schema migration is required. Scans use a short-lived lock, and `/deletesource` removes queued items from the deleted source.
+Scans automatically delete unapproved `new`, `draft`, `failed`, and `rejected` items older than **three days**. Published items are preserved, and permanent `expired:<guid>` plus canonical URL tombstones prevent deleted stories from being ingested again; no schema migration is required. Scans use a short-lived lock, bounded D1 queries and a reusable dedup index, and `/deletesource` removes queued items from the deleted source. Cron and manual scans process small priority-aware batches rather than the full source list/history in one invocation.
 
 ## Building the Cloudflare bundle
 
@@ -36,9 +36,11 @@ Always rebuild `cloudflare/worker.bundle.js` after changing `cloudflare/src/` or
 1. **D1** → create database → run `cloudflare/schema.sql` in its Console.
 2. **Workers → Create → Handler Editor** → paste `cloudflare/worker.bundle.js` → Deploy.
 3. **Settings → Variables** → D1 binding named `DB` (or `DB_BINDING` — both accepted) → select the database; add secrets `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` (optional `GEMINI_API_KEY`, `GROQ_MODEL`, `GEMINI_MODEL`), and `WEBHOOK_SETUP_KEY` (any random one-time password). To use **multiple LLM keys for fallback**, store comma-separated lists in `GROQ_API_KEYS`, `GEMINI_API_KEYS`, or `OPENROUTER_API_KEYS` (optional `OPENROUTER_MODEL`). HTTP 429 rate limits don't burn item retries: provider attempts and scan items have a one-second gap, the scan stops early, and items retry on a later run. **Market report keys**: `ARZDIGITAL_API_KEY` (free at console.arzdigital.com — 300 credits/day, one `/v1/prices` call for dollar/gold/Emami/BTC/Tether) enables all five Iran/crypto assets; `OILPRICEAPI_KEY` (free at oilpriceapi.com) optionally enables Brent oil. Create keys yourself and store them as secrets — never paste them in chat.
-4. **Triggers → Add Cron** → `*/30 * * * *` (news scan) **and** `0 8,11,14,17,20 * * *` (market reports — Tehran 11:30 / 14:30 / 17:30 / 20:30 / 23:30). The Free plan allows 5 cron triggers per account; this Worker uses 2. If you deploy the bundle from the dashboard, add both crons in the dashboard trigger settings too — editing `wrangler.toml` alone does not configure a dashboard-deployed Worker.
+4. **Triggers → Add Cron** → `*/5 * * * *` (lightweight news batches) **and** `0 8,11,14,17,20 * * *` (market reports — Tehran 11:30 / 14:30 / 17:30 / 20:30 / 23:30). The Free plan allows 5 cron triggers per account; this Worker uses 2. If you deploy the bundle from the dashboard, add both crons in the dashboard trigger settings too — editing `wrangler.toml` alone does not configure a dashboard-deployed Worker. If the previous news cron was `*/30 * * * *`, replace it with `*/5 * * * *`.
 5. Open `https://<worker-url>/register?key=<WEBHOOK_SETUP_KEY>` once — sets the Telegram webhook **and** the slash command menu. Revisit after each deploy to refresh the menu.
 6. In Telegram: `/setup` → forward a channel post (auto-sets channel + `@username` signature) → `/autopublish on` → `/scan`.
+
+**Existing source lists**: `/addsource` recognizes the built-in preset URLs and applies their priority/review policy. Add `wfwitness`, `VahidOnline`, Guardian, Euronews, NYT World, Axios, BBC, Al Jazeera, Middle East Eye and IRNA as needed; use `/sourcelist` to find IDs and `/deletesource <id>` to retire old Iranian/duplicate feeds. Unknown custom URLs start in `draft_only` mode. Changing `DEFAULT_SOURCES` does not resurrect sources you previously deleted.
 
 **CLI alternative**: `npx wrangler login`, then in `cloudflare/`: `wrangler d1 create`, `wrangler d1 execute --file schema.sql`, `wrangler secret put …`, `wrangler deploy`. `wrangler.toml` already declares the D1 binding and cron trigger.
 
@@ -65,6 +67,10 @@ If @BotFather shows **Serverless** for your bot: `npm install`, `npx tgcloud log
 ## Bot commands (admin only)
 
 `/start` `/help` `/setup` `/setchannel` `/setusername` `/source` `/addsource` `/sourcelist` `/deletesource` `/autopublish` `/scan` `/market` `/ailog` `/queue` `/status`
+
+`/start` and `/help` open the **Control Room** with inline buttons for Scan, Queue, Status, Sources, AI log and Market. `/status` shows top-priority sources, the last scan mode/batch and scan-lock remaining time. `/sourcelist` shows each source's priority, review mode and media policy. `/scan` processes the next bounded batch and reports inserted, processed, published, duplicate and triage counts; a lock response includes the remaining seconds.
+
+Urgent reports from sources with `urgentReports` enabled are detected before generation, forced to high importance, rewritten as one Persian line with a `گزارش مردمی` or `شایعه` prefix, and auto-published only when auto-publish is on and the source policy allows it. Regular posts keep the headline + brief-paragraph format. Feed video is attempted before photos, with bounded downloads and text fallback.
 
 `/market` posts the market report to the channel immediately (dollar, Tether, gold, Emami coin, Bitcoin, Brent oil with 24h change %, no source line). Scheduled market reports run 5× daily at Tehran 11:30 / 14:30 / 17:30 / 20:30 / 23:30 via cron `0 8,11,14,17,20 * * *`. The report is a deterministic Persian template — no LLM or Workers AI is used for it.
 

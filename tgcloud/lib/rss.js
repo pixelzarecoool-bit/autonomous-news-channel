@@ -63,6 +63,28 @@ function extractImage(block, rawContent) {
   return candidates.length > 0 ? decodeEntities(candidates[0]) : '';
 }
 
+function extractVideo(block, rawContent) {
+  const candidates = [];
+  const videoTag = rawContent.match(/<video\b[^>]*>/i)?.[0];
+  if (videoTag) {
+    const src = firstAttr(videoTag, 'video', 'src');
+    if (src) candidates.push(src);
+  }
+  const mediaTag = block.match(/<media:content\b[^>]*>/i)?.[0];
+  if (mediaTag) {
+    const url = firstAttr(mediaTag, 'media:content', 'url');
+    const type = firstAttr(mediaTag, 'media:content', 'type');
+    if (url && ((type && /video/i.test(type)) || /\.mp4(?:$|\?)/i.test(url))) candidates.push(url);
+  }
+  const enclosureTag = block.match(/<enclosure\b[^>]*>/i)?.[0];
+  if (enclosureTag) {
+    const url = firstAttr(enclosureTag, 'enclosure', 'url');
+    const type = firstAttr(enclosureTag, 'enclosure', 'type');
+    if (url && ((type && /video/i.test(type)) || /\.mp4(?:$|\?)/i.test(url))) candidates.push(url);
+  }
+  return candidates.length > 0 ? decodeEntities(candidates[0]) : null;
+}
+
 const TRACKING_PARAM_RE = /^(utm_|at_medium|at_campaign|at_source|fbclid|gclid)/i;
 
 export function cleanUrl(url) {
@@ -89,6 +111,7 @@ function parseItem(block, isAtom) {
   }
   const rawContent = tag(block, 'content:encoded') || tag(block, 'content') || tag(block, 'description') || tag(block, 'summary');
   const image = extractImage(block, rawContent);
+  const videoUrl = extractVideo(block, rawContent);
   const guid = tag(block, 'guid') || tag(block, 'id');
   const published = tag(block, 'pubDate') || tag(block, 'published') || tag(block, 'updated') || tag(block, 'date');
   return {
@@ -97,6 +120,7 @@ function parseItem(block, isAtom) {
     guid,
     published,
     image,
+    videoUrl,
     content: stripHtml(rawContent).slice(0, 3000),
   };
 }

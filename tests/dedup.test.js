@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   canonicalUrl,
+  createDedupIndex,
   dedupKeys,
   dedupMetadata,
   findDuplicate,
@@ -133,4 +134,28 @@ test('Persian normalization and similarity handle Arabic character variants', ()
   assert.equal(normalizeDedupText('كي'), normalizeDedupText('کی'));
   assert.ok(similarity('خبر مهم ایران', 'خبر مهم ایران') === 1);
   assert.ok(similarity('خبر مهم ایران', 'ورزش فوتبال') < 0.5);
+});
+
+test('indexed dedup matches exact URLs and fuzzy stories like the standard path', () => {
+  const existing = {
+    id: 1,
+    guid: 'existing-guid',
+    title: 'خبر مهم ایران',
+    content: 'جزئیات خبر مهم ایران',
+    url: 'https://example.com/story',
+    createdAt: new Date(now).toISOString(),
+  };
+  const index = createDedupIndex([existing]);
+  const exact = { ...existing, guid: 'different-guid' };
+  assert.equal(findDuplicate(exact, null, { now, index }), existing);
+  const fuzzy = {
+    guid: 'new-guid',
+    title: 'خبر مهم ایران',
+    content: 'جزئیات خبر مهم ایران',
+    url: 'https://example.com/other',
+    createdAt: new Date(now).toISOString(),
+  };
+  assert.equal(findDuplicate(fuzzy, null, { now, index }), existing);
+  const distinct = { ...fuzzy, title: 'ورزش فوتبال', content: 'گزارش مسابقه فوتبال', url: 'https://example.com/sport' };
+  assert.equal(findDuplicate(distinct, null, { now, index }), null);
 });

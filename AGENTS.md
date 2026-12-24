@@ -4,7 +4,7 @@ Orientation for AI coding assistants (and humans) working on **autonomous-news-c
 
 ## What this project is
 
-A free, autonomous Telegram news channel bot. It scans RSS sources, rewrites stories in Persian with an LLM, rates importance against the **Iran Line beat** (Iran / Middle East / USA / Israel — war, security, politics, economy tied to Iran's regional role), auto-publishes the important ones and sends the rest to an admin review queue. Three runtimes share the same logic: **Cloudflare Workers (primary)**, GitHub Actions, and Telegram Serverless.
+A free, autonomous Telegram news channel bot. It scans RSS sources in bounded priority-aware batches, rewrites stories in Persian with an LLM, rates importance against the **Iran Line beat** (Iran / Middle East / USA / Israel and major world conflicts), auto-publishes allowed important stories and sends the rest to an admin review queue. Three runtimes share the same logic: **Cloudflare Workers (primary)**, GitHub Actions, and Telegram Serverless.
 
 Full documentation (keep it updated with every change):
 - [docs/PROJECT_FA.md](docs/PROJECT_FA.md) — goal, beat, sources, capabilities, roadmap (Persian)
@@ -15,7 +15,7 @@ Full documentation (keep it updated with every change):
 
 | Path | What it is |
 |---|---|
-| `tgcloud/lib/` | **Pure shared modules** — `config.js`, `rss.js`, `dedup.js`, `format.js`, `llm.js`, `text.js`, `items.js`, `aiLog.js`. No runtime SDK imports; unit tested. |
+| `tgcloud/lib/` | **Pure shared modules** — `config.js`, `sourcePolicy.js`, `http.js`, `rss.js`, `dedup.js`, `format.js`, `llm.js`, `text.js`, `items.js`, `aiLog.js`. No runtime SDK imports; unit tested. |
 | `tgcloud/` | Telegram Serverless edition (schema, handlers, tasks) — optional runtime |
 | `cloudflare/src/` | Cloudflare Worker runtime (primary): `worker.js`, `store.js` (D1), `telegram.js`, `processor.js`, `handlers.js`, `publisher.js`, `channel.js`, `market.js` |
 | `cloudflare/worker.bundle.js` | Single-file esbuild bundle deployed to the dashboard — **rebuild after any src/lib change** |
@@ -25,15 +25,16 @@ Full documentation (keep it updated with every change):
 
 ## Rules that bite
 
-- **Pure libs stay pure**: nothing in `tgcloud/lib/{config,rss,dedup,format,llm,text,items,aiLog}.js` may import `sdk` or runtime-specific modules — tests and all runtimes depend on that.
-- **Telegram formatting**: sends use `parse_mode: HTML`; only `<b>` tags are allowed (`sanitizeHtml` escapes everything else). `directionSafe` isolates Latin/digit runs while skipping tags/entities; `normalizePost` merges emoji-only first lines. Standard posts always contain a bold headline, one blank line, one brief friendly paragraph, and a blank line before the channel signature.
-- **Deduplication**: `dedup.js` canonicalizes URLs (tracking parameters, protocol/host variants, trailing slashes) and computes Persian-aware title/content fingerprints with a three-day story window. GUID and canonical URL tombstones are permanent; inactive-source queued items are removed without deleting published history. Scans are serialized with a short-lived lock.
+- **Pure libs stay pure**: nothing in `tgcloud/lib/{config,sourcePolicy,http,rss,dedup,format,llm,text,items,aiLog}.js` may import `sdk` or runtime-specific modules — tests and all runtimes depend on that.
+- **Telegram formatting**: sends use `parse_mode: HTML`; only `<b>` tags are allowed (`sanitizeHtml` escapes everything else). `directionSafe` isolates Latin/digit runs while skipping tags/entities; `normalizePost` merges emoji-only first lines. Standard posts contain a bold headline, one blank line, one brief friendly paragraph, and a blank line before the channel signature. Urgent reports remain one line with a `گزارش مردمی` or `شایعه` prefix.
+- **Deduplication**: `dedup.js` canonicalizes URLs (tracking parameters, protocol/host variants, trailing slashes) and computes Persian-aware title/content fingerprints with a three-day story window. GUID and canonical URL tombstones are permanent; inactive-source queued items are removed without deleting published history. Cloudflare scans use batched exact-key D1 queries, a reusable index and bounded recent history. Scans are serialized with a short-lived lock and process small source batches.
 - **No source links in posts**: sources appear only as `منبع: <label>` text plus the `@channel` signature; URLs are internal only (dedup, image lookup).
 - **Market reports are deterministic, not AI**: `cloudflare/src/market.js` builds a fixed Persian template (no LLM, no Workers AI neurons). Data: ArzDigital (`ARZDIGITAL_API_KEY`) for dollar/gold/Emami/BTC/Tether with `price_irt` and `change_irt_24h` in one call, OilPriceAPI (`OILPRICEAPI_KEY`, optional) for Brent using `changes["24h"].percent` when available. Market posts have **no `منبع:` line**, a fully bold 💰 title and bold ticker names, Persian digits, 🟢/🔴/➖ markers, blank lines around the price block and signature, and keep the raw `@channel` signature. Market cron: `0 8,11,14,17,20 * * *` (Tehran 11:30/14:30/17:30/20:30/23:30); routed in `worker.scheduled` by `event.cron`.
 - **LLM rate limits**: Groq, Gemini, and optional OpenRouter keys are tried in order. Rate-limited provider attempts wait one second, scans wait one second between items, and items remain queued after 429. Optional fallback secrets: `OPENROUTER_API_KEY` / `OPENROUTER_API_KEYS` (and `OPENROUTER_MODEL`).
-- **Telegram RSS mirrors**: third-party mirrors are unofficial polling feeds. Use them only draft-only with a first-scan backlog baseline and original Telegram URL dedup; prefer tested official feeds when available. See `docs/SOURCES.md`.
+- **Telegram RSS mirrors**: third-party mirrors are unofficial polling feeds. `wfwitness` defaults to high-priority auto-important and `VahidOnline` to important-only with a per-scan cap; unknown custom mirrors start draft-only. Use original Telegram URL dedup and a first-scan backlog baseline for new mirrors. Urgent short incident reports use one-line `گزارش مردمی`/`شایعه` formatting and auto-publish only when policy and `/autopublish` allow it. See `docs/SOURCES.md`.
 - **Stale queue cleanup**: scans delete unapproved `new`, `draft`, `failed`, and `rejected` items older than three days, preserve published items, and write `expired:<guid>` plus canonical URL tombstones. `/deletesource` and scans also remove queued items whose source is no longer configured.
 - **AI observability**: successful generations store `ai.provider`, `ai.model`, and `ai.generatedAt` on the item. Admin-only `/ailog [1-10]` defaults to 5 detailed recent entries with original/source attribution, Tehran timestamps, status, importance, retries, media type, and provider/model totals; source metadata remains visible when public `/source` labeling is off, and public channel posts do not expose this metadata.
+- **Admin Control Room**: `/start` and `/help` expose inline quick actions; `/status` shows priority sources, scan mode/batch and lock remaining time; `/sourcelist` shows policy/media metadata; `/scan` reports batch and triage/dedup counts. Bot interactions stay English while channel posts stay Persian.
 - **Secrets**: never commit or paste tokens/keys — platform secrets only.
 - **Every PR must update docs** (README, `docs/`, `AGENTS.md`) — see `.github/PULL_REQUEST_TEMPLATE.md`.
 - **Verify before pushing**: `npm test`, rebuild the bundle with esbuild, `node --check` runtime files.

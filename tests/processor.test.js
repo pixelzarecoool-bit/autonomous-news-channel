@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { scan } from '../cloudflare/src/processor.js';
+import { processItem, scan } from '../cloudflare/src/processor.js';
 
 function feed(items) {
   return `<?xml version="1.0"?><rss version="2.0"><channel>${items.map((item) => `
@@ -78,6 +78,33 @@ test('scan releases its lock after completion', async () => {
   assert.equal(released, 'owner-1');
 });
 
+test('scheduled scan fetches only a bounded source batch', async () => {
+  const sources = [
+    { id: 'one', type: 'rss', url: 'https://one.test/feed', name: 'One', active: true, priority: 100 },
+    { id: 'two', type: 'rss', url: 'https://two.test/feed', name: 'Two', active: true, priority: 80 },
+    { id: 'three', type: 'rss', url: 'https://three.test/feed', name: 'Three', active: true, priority: 60 },
+  ];
+  const store = makeStore(sources);
+  const originalFetch = globalThis.fetch;
+  const fetched = [];
+  globalThis.fetch = async (url) => {
+    fetched.push(url);
+    return {
+      ok: true,
+      text: async () => feed([{ title: `Story ${fetched.length}`, link: `https://example.com/${fetched.length}`, content: fetched.length === 1 ? 'alpha' : 'beta' }]),
+    };
+  };
+  try {
+    const stats = await scan(store, async () => {}, {}, { scheduled: true });
+    assert.equal(stats.mode, 'scheduled');
+    assert.equal(fetched.length, 2);
+    assert.equal(stats.sources.length, 2);
+    assert.equal(stats.inserted, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('scan removes queued items from sources that are no longer configured', async () => {
   const sources = [{ id: 'bbc', type: 'rss', url: 'https://bbc.test/feed', name: 'BBC', active: true }];
   const store = makeStore(sources, [{
@@ -96,6 +123,56 @@ test('scan removes queued items from sources that are no longer configured', asy
     assert.equal(stats.inactiveCleaned, 1);
     assert.equal(store.items.length, 0);
     assert.equal(store.settings.has('expired:old-tabnak-item'), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('urgent Telegram reports become high-priority one-line auto-published posts', async () => {
+  const sources = [{ id: 'wfwitness', active: true, urgentReports: true, reviewMode: 'auto_important', priority: 100, allowArticleImageLookup: false }];
+  const settings = new Map([
+    ['channel_id', -1],
+    ['channel_username', '@IranLineNews'],
+    ['auto_publish', true],
+    ['show_source', false],
+    ['admin_ids', []],
+  ]);
+  const item = {
+    id: 1,
+    sourceId: 'wfwitness',
+    sourceName: 'wfwitness',
+    title: 'انفجار در شهر',
+    content: 'انفجار در شهر؛ مردم در محل هستند',
+    status: 'new',
+    retries: 0,
+  };
+  const store = {
+    getSources: async () => sources,
+    getSetting: async (key, fallback = null) => settings.has(key) ? settings.get(key) : fallback,
+    setSetting: async (key, value) => settings.set(key, value),
+    updateItem: async () => {},
+  };
+  const sent = [];
+  const tg = async (method, params) => {
+    sent.push({ method, params });
+    return {};
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ choices: [{ message: { content: 'IMPORTANCE: low\nPOST:\nانفجار در شهر\nمردم در محل هستند' } }] }),
+  });
+  try {
+    const result = await processItem(store, tg, { GROQ_API_KEY: 'test-key', GROQ_MODEL: 'test-model' }, item, { scheduled: true, sources });
+    assert.equal(result, 'done');
+    assert.equal(item.status, 'published');
+    assert.equal(item.importance, 'high');
+    assert.ok(item.post.startsWith('🚨 <b>گزارش مردمی:</b>'));
+    assert.ok(!item.post.includes('\n'));
+    const message = sent.find((entry) => entry.method === 'sendMessage');
+    assert.ok(message);
+    assert.ok(message.params.text.includes('گزارش مردمی'));
+    assert.ok(!message.params.text.includes('\n\n@IranLineNews'));
   } finally {
     globalThis.fetch = originalFetch;
   }

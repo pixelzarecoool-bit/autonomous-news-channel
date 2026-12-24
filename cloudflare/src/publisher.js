@@ -1,23 +1,27 @@
 import { buildPostText } from '../../tgcloud/lib/format.js';
+import { fetchWithTimeout, readResponseBytes } from '../../tgcloud/lib/http.js';
+import { DEFAULTS } from '../../tgcloud/lib/config.js';
+
+const TELEGRAM_TIMEOUT_MS = 20000;
 
 async function fetchBytes(url) {
-  const res = await fetch(url);
+  const res = await fetchWithTimeout(fetch, url, {}, DEFAULTS.fetchTimeoutMs);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return new Uint8Array(await res.arrayBuffer());
+  return readResponseBytes(res, DEFAULTS.mediaMaxBytes);
 }
 
 async function telegramFileBytes(env, fileId) {
   const token = env.TELEGRAM_BOT_TOKEN;
-  const fileRes = await fetch(`https://api.telegram.org/bot${token}/getFile`, {
+  const fileRes = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${token}/getFile`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ file_id: fileId }),
-  });
+  }, TELEGRAM_TIMEOUT_MS);
   const fileData = await fileRes.json();
   if (!fileData.ok) throw new Error(`getFile: ${fileData.description}`);
-  const res = await fetch(`https://api.telegram.org/file/bot${token}/${fileData.result.file_path}`);
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/file/bot${token}/${fileData.result.file_path}`, {}, TELEGRAM_TIMEOUT_MS);
   if (!res.ok) throw new Error(`file download HTTP ${res.status}`);
-  return new Uint8Array(await res.arrayBuffer());
+  return readResponseBytes(res, DEFAULTS.mediaMaxBytes);
 }
 
 async function sendPhoto(env, chatId, bytes, caption) {
@@ -26,7 +30,7 @@ async function sendPhoto(env, chatId, bytes, caption) {
   form.append('photo', new Blob([bytes], { type: 'image/jpeg' }), 'photo.jpg');
   form.append('caption', caption.slice(0, 1000));
   form.append('parse_mode', 'HTML');
-  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: 'POST', body: form });
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: 'POST', body: form }, TELEGRAM_TIMEOUT_MS);
   const data = await res.json();
   if (!data.ok) throw new Error(`sendPhoto: ${data.description}`);
   return data.result;
@@ -38,7 +42,7 @@ async function sendVideo(env, chatId, bytes, caption) {
   form.append('video', new Blob([bytes], { type: 'video/mp4' }), 'video.mp4');
   form.append('caption', caption.slice(0, 1000));
   form.append('parse_mode', 'HTML');
-  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendVideo`, { method: 'POST', body: form });
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendVideo`, { method: 'POST', body: form }, TELEGRAM_TIMEOUT_MS);
   const data = await res.json();
   if (!data.ok) throw new Error(`sendVideo: ${data.description}`);
   return data.result;
@@ -51,16 +55,18 @@ export async function publishItem(env, tg, channelId, item, channelUsername, inc
     sourceLabel: item.sourceLabel || item.sourceName,
     channelUsername,
     includeSource,
+    signatureBlankLine: !item.urgent,
   });
-  if (item.videoFileId) {
+  const mediaAllowed = !['text_only', 'none'].includes(item.mediaPolicy);
+  if (mediaAllowed && (item.videoFileId || item.videoUrl)) {
     try {
-      const bytes = await telegramFileBytes(env, item.videoFileId);
+      const bytes = item.videoFileId ? await telegramFileBytes(env, item.videoFileId) : await fetchBytes(item.videoUrl);
       return await sendVideo(env, channelId, bytes, text);
     } catch (e) {
-      console.warn('video publish failed, falling back to text only', { error: e.message });
+      console.warn('video publish failed, falling back to other media', { error: e.message });
     }
   }
-  if (item.photoFileId || item.imageUrl) {
+  if (mediaAllowed && (item.photoFileId || item.imageUrl)) {
     try {
       const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
       return await sendPhoto(env, channelId, bytes, text);

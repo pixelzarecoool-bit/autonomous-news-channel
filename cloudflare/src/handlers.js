@@ -1,7 +1,8 @@
 import { hashText } from '../../tgcloud/lib/rss.js';
 import { classifyForward } from '../../tgcloud/lib/forward.js';
 import { explainError } from '../../tgcloud/lib/errors.js';
-import { approvalKeyboard } from '../../tgcloud/lib/format.js';
+import { approvalKeyboard, adminMenuKeyboard } from '../../tgcloud/lib/format.js';
+import { findDefaultSource } from '../../tgcloud/lib/config.js';
 import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
 import { processItem, purgeSourceItems, scan } from './processor.js';
@@ -10,7 +11,8 @@ import { runMarketReport } from './market.js';
 import { buildAiLog } from '../../tgcloud/lib/aiLog.js';
 import { dedupMetadata, findDuplicate } from '../../tgcloud/lib/dedup.js';
 
-const HELP = `🗞 Iran Line — admin commands:
+const HELP = `🗞 Iran Line — Control Room
+Use the buttons below or these admin commands:
 
 /setup — bootstrap admin
 (or forward a post from your channel to auto-set it)
@@ -21,13 +23,29 @@ const HELP = `🗞 Iran Line — admin commands:
 /sourcelist — list sources
 /deletesource <id> — delete source
 /autopublish <on|off> — auto-publish important news
-/scan — scan sources now
+/scan — process the next lightweight source batch
 /market — post the market report now
 /ailog [1-10] — detailed AI/source log (default 5)
 /queue — review drafts
 /status — bot status
 
 API keys are set only via platform secrets, never in chat.`;
+
+const MENU_COMMANDS = {
+  scan: '/scan',
+  queue: '/queue',
+  status: '/status',
+  sources: '/sourcelist',
+  ailog: '/ailog',
+  market: '/market',
+};
+
+const REVIEW_MODE_LABELS = {
+  auto_important: 'Auto important',
+  important_only: 'Important only',
+  admin_review: 'Admin review',
+  draft_only: 'Draft only',
+};
 
 async function reply(tg, chatId, text, extra = {}) {
   return tg('sendMessage', { chat_id: chatId, text: directionSafe(sanitizeHtml(text)), ...extra });
@@ -49,7 +67,12 @@ export async function handleMessage(store, tg, env, message) {
     return reply(tg, message.chat.id, '⛔ Access denied — admin only.');
   }
 
-  if (command === '/start' || command === '/help') return reply(tg, message.chat.id, HELP);
+  if (command === '/start' || command === '/help') {
+    const text = command === '/start'
+      ? '👋 Welcome to Iran Line Control Room\n\nChoose an action below, or use /help for the command list.'
+      : HELP;
+    return reply(tg, message.chat.id, text, { reply_markup: adminMenuKeyboard() });
+  }
 
   if (command === '/setup') {
     if (adminIds.length === 0) {
@@ -71,14 +94,21 @@ export async function handleMessage(store, tg, env, message) {
     const sources = await store.getSources();
     const channelId = await store.getSetting('channel_id', null);
     const autoPublish = await store.getSetting('auto_publish', false);
-    return reply(tg, message.chat.id, `📊 Bot status
+    const lock = typeof store.getScanLock === 'function' ? await store.getScanLock() : null;
+    const lockSeconds = lock?.expiresAt ? Math.max(0, Math.ceil((lock.expiresAt - Date.now()) / 1000)) : null;
+    const topSources = [...sources]
+      .sort((a, b) => (b.priority || 50) - (a.priority || 50))
+      .slice(0, 3)
+      .map((source) => `${source.name} (P${source.priority || 50})`)
+      .join(', ');
+    return reply(tg, message.chat.id, `📊 Iran Line Control Room
 
-Admins: ${adminIds.length}
-Destination channel: ${channelId ?? '❌ not set'}
-RSS sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
-Auto-publish: ${autoPublish ? '✅ on' : '⏸ off'}
+Destination: ${channelId ?? '❌ not set'} | Auto-publish: ${autoPublish ? '✅ on' : '⏸ off'}
+Sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
+Top priority: ${topSources || 'none'}
 New: ${count('new')} | Drafts: ${count('draft')} | Published: ${count('published')}
-Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.errors.length}` : 'not run yet'}`);
+Last scan: ${last ? `${last.time} | ${last.mode || 'manual'} | ${last.inserted} new | ${last.errors?.length || 0} errors${last.sources?.length ? ` | ${last.sources.join(', ')}` : ''}` : 'not run yet'}
+Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { reply_markup: adminMenuKeyboard() });
   }
 
   const origin = message.forward_origin;
@@ -168,17 +198,25 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
         const url = args[0];
         if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, 'Usage: /addsource <rss_url> [name]');
         const sources = await store.getSources();
-        if (sources.some((s) => s.url === url)) return reply(tg, message.chat.id, 'This source was already added.');
-        const name = args.slice(1).join(' ') || new URL(url).hostname;
-        sources.push({ id: hashText(url), type: 'rss', url, name, active: true });
+        const preset = findDefaultSource(url);
+        if (sources.some((source) => source.url === url || (preset && source.id === preset.id))) return reply(tg, message.chat.id, 'This source was already added.');
+        const name = args.slice(1).join(' ') || preset?.name || new URL(url).hostname;
+        const source = preset
+          ? { ...preset, name }
+          : { id: hashText(url), type: 'rss', url, name, active: true, reviewMode: 'draft_only' };
+        sources.push(source);
         await store.setSources(sources);
-        return reply(tg, message.chat.id, `✅ Source added: ${name}`);
+        return reply(tg, message.chat.id, `✅ Source added: ${name}\nPriority: ${source.priority || 50} | ${REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || 'Auto important'}`);
       }
       case '/sourcelist': {
         const sources = await store.getSources();
         if (sources.length === 0) return reply(tg, message.chat.id, 'No sources added yet.');
-        const lines = sources.map((s, i) => `${i + 1}. ${s.active !== false ? '✅' : '⛔'} ${s.name}\n   id: ${s.id}\n   ${s.url}`);
-        return reply(tg, message.chat.id, `Sources (${sources.length}):\n\n${lines.join('\n\n')}`);
+        const lines = sources.map((source, index) => {
+          const role = source.telegramMirror ? 'Telegram primary' : (source.priority || 50) >= 55 ? 'International core' : (source.priority || 50) <= 20 ? 'Iranian review' : 'Source';
+          const mode = REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || 'Auto important';
+          return `${index + 1}. ${source.active !== false ? '✅' : '⛔'} ${source.name} — P${source.priority || 50}\n   ${role} | ${mode} | ${source.mediaPolicy || 'auto'} media\n   id: ${source.id}\n   ${source.url}`;
+        });
+        return reply(tg, message.chat.id, `🛰️ Sources (${sources.length})\n\n${lines.join('\n\n')}`);
       }
       case '/deletesource': {
         const sources = await store.getSources();
@@ -198,8 +236,12 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       }
       case '/scan': {
         const stats = await scan(store, tg, env);
-        if (stats.skipped) return reply(tg, message.chat.id, '⏳ A scan is already running. Please try again shortly.');
-        return reply(tg, message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates || 0} duplicates, ${stats.errors.length} errors.`);
+        if (stats.skipped) {
+          const lock = typeof store.getScanLock === 'function' ? await store.getScanLock() : null;
+          const seconds = lock?.expiresAt ? Math.max(0, Math.ceil((lock.expiresAt - Date.now()) / 1000)) : null;
+          return reply(tg, message.chat.id, `⏳ A scan batch is already running${seconds === null ? '' : ` (${seconds}s lock remaining)`}. Please try again shortly.`);
+        }
+        return reply(tg, message.chat.id, `✅ Scan batch complete\nSources: ${stats.sources?.join(', ') || 'none'}\n${stats.inserted} new | ${stats.processed} processed | ${stats.published || 0} published | ${stats.duplicates || 0} duplicates | ${stats.triageSkipped || 0} triaged out | ${stats.errors.length} errors`);
       }
       case '/market': {
         try {
@@ -226,7 +268,9 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
           .slice(0, 5);
         if (drafts.length === 0) return reply(tg, message.chat.id, '📭 Draft queue is empty.');
         for (const item of drafts) {
-          await reply(tg, message.chat.id, `📝 Draft #${item.id} — ${item.title}\n\n${item.post || ''}`, { reply_markup: approvalKeyboard(item.id) });
+          const badge = item.urgent ? '🚨 URGENT' : item.importance === 'high' ? '🔥 HIGH' : '📝 REVIEW';
+          const media = item.videoFileId || item.videoUrl ? 'video' : item.photoFileId || item.imageUrl ? 'photo' : 'text';
+          await reply(tg, message.chat.id, `📰 Draft #${item.id} ${badge}\nSource: ${item.sourceLabel || item.sourceName || item.sourceId} | Importance: ${item.importance || 'unknown'} | Media: ${media}\n\n${item.post || item.title || ''}`, { reply_markup: approvalKeyboard(item.id) });
         }
         return;
       }
@@ -240,7 +284,14 @@ export async function handleCallback(store, tg, env, query) {
   const answer = (text) => tg('answerCallbackQuery', { callback_query_id: query.id, text });
   const adminIds = await store.getSetting('admin_ids', []);
   if (!adminIds.includes(query.from?.id)) return answer('⛔ Access denied');
-  const [action, rawId] = String(query.data || '').split(':');
+  const data = String(query.data || '');
+  if (data.startsWith('menu:')) {
+    const command = MENU_COMMANDS[data.slice(5)];
+    if (!command || !query.message?.chat) return answer('❌ Menu action unavailable');
+    await answer('Opening…');
+    return handleMessage(store, tg, env, { chat: query.message.chat, from: query.from, text: command });
+  }
+  const [action, rawId] = data.split(':');
   const itemId = Number(rawId);
   if (!['approve', 'reject'].includes(action) || !Number.isInteger(itemId)) return answer('Invalid action');
   const item = await store.getItemById(itemId);
