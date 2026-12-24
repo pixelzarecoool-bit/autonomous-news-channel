@@ -6,6 +6,7 @@ import { getAdminIds, isAdmin } from '../lib/admin.js';
 import { PROVIDERS, maskKey } from '../lib/config.js';
 import { hashText } from '../lib/rss.js';
 import { approvalKeyboard } from '../lib/format.js';
+import { dedupMetadata, findDuplicate, permanentDedupKeys } from '../lib/dedup.js';
 
 const HELP = `🗞 autonomous-news-channel
 
@@ -108,7 +109,15 @@ async function handleDeleteSource(message, args) {
     return;
   }
   await setSetting('sources', next);
-  await reply(message, '✅ منبع حذف شد.');
+  const queued = await db.select().from(items).where(eq(items.sourceId, id)).all();
+  let removed = 0;
+  for (const item of queued) {
+    if (item.status === 'published') continue;
+    for (const key of permanentDedupKeys(item)) await setSetting(`expired:${key}`, true);
+    await db.delete(items).where(eq(items.id, item.id)).run();
+    removed += 1;
+  }
+  await reply(message, `✅ منبع حذف شد. ${removed} آیتم در صف حذف شد.`);
 }
 
 async function handleAddKey(message, args) {
@@ -167,11 +176,14 @@ async function handleScan(message) {
 }
 
 async function handleQueue(message) {
-  const drafts = await db.select().from(items)
+  const sources = await getSources();
+  const activeSourceIds = new Set(sources.filter((source) => source.active !== false).map((source) => source.id));
+  const drafts = (await db.select().from(items)
     .where(eq(items.status, 'draft'))
     .orderBy(desc(items.id))
-    .limit(5)
-    .all();
+    .all())
+    .filter((item) => item.sourceId === 'forward' || activeSourceIds.has(item.sourceId))
+    .slice(0, 5);
   if (drafts.length === 0) {
     await reply(message, '📭 صف پیش‌نویس خالی است.');
     return;
@@ -230,18 +242,35 @@ async function handleNewsForward(message, origin) {
   const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? 'unknown'}:${origin.message_id ?? message.message_id}`;
   const guid = `fwd:${hashText(originKey)}`;
   const title = text.split('\n')[0].slice(0, 120);
+  const candidate = {
+    sourceId: 'forward',
+    guid,
+    title,
+    url: null,
+    content: text.slice(0, 3000),
+    status: 'new',
+    raw: {
+      sourceName: origin.chat?.title || origin.sender_chat?.title || 'Forwarded message',
+      photoFileId: hasPhoto ? message.photo[message.photo.length - 1].file_id : null,
+    },
+  };
+  candidate.dedup = dedupMetadata(candidate);
+  candidate.raw.dedup = candidate.dedup;
+  const duplicate = findDuplicate(candidate, await db.select().from(items).all());
+  if (duplicate) {
+    await setSetting(`expired:${guid}`, true);
+    await reply(message, '🔁 این خبر قبلاً ثبت شده بود.');
+    return;
+  }
   const rows = await db.insert(items)
     .values({
-      sourceId: 'forward',
-      guid,
-      title,
-      url: null,
-      content: text.slice(0, 3000),
-      status: 'new',
-      raw: {
-        sourceName: origin.chat?.title || origin.sender_chat?.title || 'Forwarded message',
-        photoFileId: hasPhoto ? message.photo[message.photo.length - 1].file_id : null,
-      },
+      sourceId: candidate.sourceId,
+      guid: candidate.guid,
+      title: candidate.title,
+      url: candidate.url,
+      content: candidate.content,
+      status: candidate.status,
+      raw: candidate.raw,
     })
     .onConflictDoNothing({ target: items.guid })
     .returning({ id: items.id })

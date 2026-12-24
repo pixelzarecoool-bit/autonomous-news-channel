@@ -17,9 +17,9 @@ Setup, testing, building and deploying the autonomous-news-channel project. Prod
 npm test
 ```
 
-Runs `node --test` over `tests/`. Pure shared libs live in `tgcloud/lib/` and must stay free of runtime SDK imports so tests and all runtimes can use them. Add tests for every change to those libs.
+Runs `node --test` over `tests/`. Pure shared libs live in `tgcloud/lib/` and must stay free of runtime SDK imports so tests and all runtimes can use them. Add tests for every change to those libs. Deduplication tests cover canonical URLs, Persian normalization, story similarity, tombstones, and scan-level duplicate/inactive-source handling.
 
-Scans automatically delete unapproved `new`, `draft`, `failed`, and `rejected` items older than **three days**. Published items are preserved, and `expired:<guid>` tombstones prevent deleted stories from being ingested again; no schema migration is required.
+Scans automatically delete unapproved `new`, `draft`, `failed`, and `rejected` items older than **three days**. Published items are preserved, and permanent `expired:<guid>` plus canonical URL tombstones prevent deleted stories from being ingested again; no schema migration is required. Scans use a short-lived lock, and `/deletesource` removes queued items from the deleted source.
 
 ## Building the Cloudflare bundle
 
@@ -70,6 +70,6 @@ If @BotFather shows **Serverless** for your bot: `npm install`, `npx tgcloud log
 
 `/ailog [1-10]` is an admin-only AI observability log. It shows recent AI-generated headlines with provider, model, timestamp, and status, plus totals by provider/model for published, draft, rejected, failed, and new items. Metadata is stored on each item as `ai.provider`, `ai.model`, and `ai.generatedAt`; it is not added to public channel posts.
 
-`/setusername` without arguments shows the current signature (`off` clears it). `/source on|off` toggles the `منبع:` label in posts for debugging or restyling.
+`/setusername` without arguments shows the current signature (`off` clears it). `/source on|off` toggles the `منبع:` label in posts for debugging or restyling. `/deletesource <id>` also removes that source's unapproved queued items and writes deduplication tombstones; published history is preserved. Tested Telegram mirror and official feed options are documented in [SOURCES.md](SOURCES.md).
 
 Non-admin messages and forwards are refused. The slash command menu is registered by the Cloudflare `/register` endpoint. **Bot interactions (replies, command menu, admin DMs) are in English; channel posts remain Persian.**

@@ -1,7 +1,7 @@
 import { api } from 'sdk';
 import db, { eq } from 'sdk/db';
 import { items } from '../schema.js';
-import { getSetting } from '../lib/settings.js';
+import { getSetting, getSources } from '../lib/settings.js';
 import { isAdmin } from '../lib/admin.js';
 import { publishItem } from '../lib/publisher.js';
 
@@ -30,6 +30,13 @@ export default async function (query, ctx) {
   if (item.status === 'published') {
     await answer('✅ این خبر قبلاً منتشر شده است.');
     return;
+  }
+  if (item.sourceId !== 'forward') {
+    const sources = await getSources();
+    if (!sources.some((source) => source.id === item.sourceId && source.active !== false)) {
+      await answer('❌ این منبع دیگر فعال نیست');
+      return;
+    }
   }
   const channelId = await getSetting('channel_id', null);
   if (channelId === null) {

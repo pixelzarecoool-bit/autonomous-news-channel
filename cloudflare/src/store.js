@@ -45,6 +45,11 @@ export function createStore(env) {
     return expired ? { guid, status: 'expired' } : null;
   }
 
+  async function getExpiredKeys() {
+    const { results } = await DB.prepare("SELECT key FROM settings WHERE key LIKE 'expired:%'").all();
+    return results.map((row) => row.key.slice('expired:'.length));
+  }
+
   async function getItemById(id) {
     const row = await DB.prepare('SELECT id, data FROM items WHERE id = ?').bind(id).first();
     return row ? rowToItem(row) : null;
@@ -68,5 +73,20 @@ export function createStore(env) {
     await DB.prepare('DELETE FROM items WHERE id = ?').bind(id).run();
   }
 
-  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getItemById, createItem, updateItem, deleteItem };
+  async function acquireScanLock(ttlMs = 10 * 60 * 1000) {
+    const owner = crypto.randomUUID();
+    const value = JSON.stringify({ owner, expiresAt: Date.now() + ttlMs });
+    const result = await DB.prepare(`
+      INSERT INTO settings (key, value) VALUES ('scan_lock', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      WHERE json_extract(settings.value, '$.expiresAt') <= ?
+    `).bind(value, Date.now()).run();
+    return result.meta.changes > 0 ? owner : null;
+  }
+
+  async function releaseScanLock(owner) {
+    await DB.prepare("DELETE FROM settings WHERE key = 'scan_lock' AND json_extract(value, '$.owner') = ?").bind(owner).run();
+  }
+
+  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getExpiredKeys, getItemById, createItem, updateItem, deleteItem, acquireScanLock, releaseScanLock };
 }

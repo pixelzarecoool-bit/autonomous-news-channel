@@ -5,6 +5,7 @@ import { directionSafe, sanitizeHtml, normalizePost } from '../../tgcloud/lib/te
 import { explainError } from '../../tgcloud/lib/errors.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
 import { isStaleItem } from '../../tgcloud/lib/items.js';
+import { dedupMetadata, findDuplicate, permanentDedupKeys } from '../../tgcloud/lib/dedup.js';
 import { publishItem } from './publisher.js';
 import { resolveChannelUsername } from './channel.js';
 
@@ -28,6 +29,39 @@ async function notifyAdmins(store, tg, text, replyMarkup) {
       console.warn('notifyAdmins failed', { chatId: id, error: e.message });
     }
   }
+}
+
+async function markItemExpired(store, item) {
+  for (const key of permanentDedupKeys(item)) {
+    await store.setSetting(`expired:${key}`, true);
+  }
+}
+
+async function removeItem(store, item) {
+  await markItemExpired(store, item);
+  await store.deleteItem(item.id);
+}
+
+export async function purgeSourceItems(store, sourceId) {
+  const items = await store.listItems();
+  let removed = 0;
+  for (const item of items) {
+    if (item.sourceId !== sourceId || item.status === 'published') continue;
+    await removeItem(store, item);
+    removed += 1;
+  }
+  return removed;
+}
+
+export async function cleanupInactiveSourceItems(store, knownSourceIds) {
+  const items = await store.listItems();
+  let removed = 0;
+  for (const item of items) {
+    if (item.sourceId === 'forward' || knownSourceIds.has(item.sourceId) || item.status === 'published') continue;
+    await removeItem(store, item);
+    removed += 1;
+  }
+  return removed;
 }
 
 async function resolveImage(item) {
@@ -59,6 +93,10 @@ export function shouldPublishDirectly({ item, autoPublish, channelId }) {
 
 export async function processItem(store, tg, env, item) {
   if (item.status !== 'new') return 'skipped';
+  if (item.sourceId !== 'forward') {
+    const sources = await store.getSources();
+    if (!sources.some((source) => source.id === item.sourceId && source.active !== false)) return 'skipped';
+  }
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
@@ -109,22 +147,32 @@ export async function cleanupStaleItems(store, now = Date.now()) {
   const stale = items.filter((item) => isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs));
   let cleaned = 0;
   for (const item of stale) {
-    if (item.guid) await store.setSetting(`expired:${item.guid}`, true);
-    await store.deleteItem(item.id);
+    await removeItem(store, item);
     cleaned += 1;
   }
   return cleaned;
 }
 
-export async function scan(store, tg, env) {
+async function scanUnlocked(store, tg, env) {
   let cleaned = 0;
   try {
     cleaned = await cleanupStaleItems(store);
   } catch (e) {
     console.error('stale item cleanup failed', { error: e.message });
   }
-  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, errors: [] };
-  const sources = (await store.getSources()).filter((s) => s.type === 'rss' && s.active !== false);
+  const allSources = await store.getSources();
+  const knownSourceIds = new Set(allSources.map((source) => source.id));
+  let inactiveCleaned = 0;
+  try {
+    inactiveCleaned = await cleanupInactiveSourceItems(store, knownSourceIds);
+  } catch (e) {
+    console.error('inactive source cleanup failed', { error: e.message });
+  }
+  const sources = allSources.filter((source) => source.type === 'rss' && source.active !== false);
+  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, inactiveCleaned, duplicates: 0, errors: [] };
+  const existingItems = await store.listItems();
+  const expiredKeys = new Set(typeof store.getExpiredKeys === 'function' ? await store.getExpiredKeys() : []);
+  const now = Date.now();
   for (const source of sources) {
     try {
       const res = await fetch(source.url);
@@ -133,10 +181,8 @@ export async function scan(store, tg, env) {
       const feedItems = parseFeed(xml, { limit: DEFAULTS.feedItemLimit });
       stats.fetched += feedItems.length;
       for (const feedItem of feedItems) {
-        const guid = itemGuid(feedItem, source.id);
-        if (await store.getItemByGuid(guid)) continue;
-        await store.createItem({
-          guid,
+        const candidate = {
+          guid: itemGuid(feedItem, source.id),
           sourceId: source.id,
           sourceName: source.name,
           sourceLabel: source.label || source.name,
@@ -145,10 +191,28 @@ export async function scan(store, tg, env) {
           url: cleanUrl(feedItem.link),
           content: feedItem.content || '',
           imageUrl: feedItem.image || null,
+          feedPublishedAt: feedItem.published || null,
           status: 'new',
           retries: 0,
           createdAt: new Date().toISOString(),
-        });
+        };
+        candidate.dedup = dedupMetadata(candidate);
+        const permanentKeys = permanentDedupKeys(candidate);
+        if (permanentKeys.some((key) => expiredKeys.has(key))) {
+          stats.duplicates += 1;
+          continue;
+        }
+        const duplicate = findDuplicate(candidate, existingItems, { now, windowMs: DEFAULTS.storyDedupWindowMs });
+        if (duplicate) {
+          stats.duplicates += 1;
+          for (const key of permanentKeys) {
+            expiredKeys.add(key);
+            await store.setSetting(`expired:${key}`, true);
+          }
+          continue;
+        }
+        const created = await store.createItem(candidate);
+        existingItems.push(created);
         stats.inserted += 1;
       }
     } catch (e) {
@@ -156,8 +220,9 @@ export async function scan(store, tg, env) {
       console.error('feed fetch failed', { source: source.url, error: e.message });
     }
   }
+  const activeSourceIds = new Set(sources.map((source) => source.id));
   const pending = (await store.listItems())
-    .filter((i) => i.status === 'new')
+    .filter((item) => item.status === 'new' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId)))
     .sort((a, b) => a.id - b.id)
     .slice(0, DEFAULTS.pendingPerScan);
   for (let index = 0; index < pending.length; index += 1) {
@@ -172,15 +237,34 @@ export async function scan(store, tg, env) {
   }
   const notices = [];
   if (stats.cleaned > 0) notices.push(`🧹 Removed ${stats.cleaned} stale item(s) older than 3 days.`);
+  if (stats.inactiveCleaned > 0) notices.push(`🗑 Removed ${stats.inactiveCleaned} item(s) from inactive sources.`);
+  if (stats.duplicates > 0) notices.push(`🧩 Skipped ${stats.duplicates} duplicate(s).`);
   if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
   for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
   for (const item of pending) {
     if (item.status === 'failed') notices.push(`❌ Item #${item.id}: ${item.error} — ${explainError(item.error)}`);
   }
   if (notices.length > 0) {
-    await notifyAdmins(store, tg, `📊 Scan report — ${stats.inserted} new, ${stats.processed} processed\n\n${notices.join('\n')}`);
+    await notifyAdmins(store, tg, `📊 Scan report — ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates\n\n${notices.join('\n')}`);
   }
 
   await store.setSetting('last_scan', stats);
   return stats;
+}
+
+export async function scan(store, tg, env) {
+  if (typeof store.acquireScanLock !== 'function') return scanUnlocked(store, tg, env);
+  const owner = await store.acquireScanLock();
+  if (!owner) {
+    return { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned: 0, inactiveCleaned: 0, duplicates: 0, errors: [], skipped: true };
+  }
+  try {
+    return await scanUnlocked(store, tg, env);
+  } finally {
+    try {
+      await store.releaseScanLock(owner);
+    } catch (e) {
+      console.warn('scan lock release failed', { error: e.message });
+    }
+  }
 }
