@@ -28,7 +28,7 @@ const HELP = `🗞 Iran Line — admin commands:
 /deletesource <id> — delete source
 /autopublish <on|off> — auto-publish important news
 /scan — scan sources now
-/ailog [1-10] — AI provider/model log
+/ailog [1-10] — detailed AI/source log (default 5)
 /queue — review drafts
 /status — bot status
 
@@ -536,7 +536,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
         return reply(message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates || 0} duplicates, ${stats.errors.length} errors.`);
       }
       case '/ailog': {
-        const limit = args[0] === undefined ? 10 : Number(args[0]);
+        const limit = args[0] === undefined ? 5 : Number(args[0]);
         if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
           return reply(message.chat.id, 'Usage: /ailog [1-10]');
         }
