@@ -1,7 +1,7 @@
 import { fetch } from 'sdk';
 import db, { eq } from 'sdk/db';
 import { items } from '../schema.js';
-import { getSetting } from '../lib/settings.js';
+import { getSetting, getSources } from '../lib/settings.js';
 import { generatePost } from '../lib/llm.js';
 import { publishItem } from '../lib/publisher.js';
 import { notifyAdmins } from '../lib/admin.js';
@@ -11,6 +11,10 @@ import { DEFAULTS } from '../lib/config.js';
 export default async function (input, ctx) {
   const item = await db.select().from(items).where(eq(items.id, input.itemId)).get();
   if (!item || item.status !== 'new') return;
+  if (item.sourceId !== 'forward') {
+    const sources = await getSources();
+    if (!sources.some((source) => source.id === item.sourceId && source.active !== false)) return;
+  }
   const providers = await getSetting('llm_providers', []);
   if (!Array.isArray(providers) || providers.length === 0) {
     console.warn('process skipped: no LLM keys configured', { itemId: item.id });

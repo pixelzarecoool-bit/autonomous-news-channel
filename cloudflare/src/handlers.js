@@ -4,10 +4,11 @@ import { explainError } from '../../tgcloud/lib/errors.js';
 import { approvalKeyboard } from '../../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
-import { processItem, scan } from './processor.js';
+import { processItem, purgeSourceItems, scan } from './processor.js';
 import { setChannel, resolveChannelUsername } from './channel.js';
 import { runMarketReport } from './market.js';
 import { buildAiLog } from '../../tgcloud/lib/aiLog.js';
+import { dedupMetadata, findDuplicate } from '../../tgcloud/lib/dedup.js';
 
 const HELP = `🗞 Iran Line — admin commands:
 
@@ -100,7 +101,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
     const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? 'unknown'}:${origin.message_id ?? message.message_id}`;
     const guid = `fwd:${hashText(originKey)}`;
     if (await store.getItemByGuid(guid)) return reply(tg, message.chat.id, '🔁 This post was already registered.');
-    const item = await store.createItem({
+    const candidate = {
       guid,
       sourceId: 'forward',
       sourceName: origin.chat?.title || origin.sender_chat?.title || 'Forwarded message',
@@ -113,7 +114,14 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       status: 'new',
       retries: 0,
       createdAt: new Date().toISOString(),
-    });
+    };
+    candidate.dedup = dedupMetadata(candidate);
+    const duplicate = findDuplicate(candidate, await store.listItems());
+    if (duplicate) {
+      await store.setSetting(`expired:${guid}`, true);
+      return reply(tg, message.chat.id, '🔁 This story was already registered.');
+    }
+    const item = await store.createItem(candidate);
     const result = await processItem(store, tg, env, item);
     if (result === 'rate_limited') {
       return reply(tg, message.chat.id, '⏳ AI provider rate limit reached. This post will be processed automatically on a later run.');
@@ -177,7 +185,8 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
         const next = sources.filter((s) => s.id !== args[0]);
         if (next.length === sources.length) return reply(tg, message.chat.id, 'No source with that id found. Check /sourcelist.');
         await store.setSources(next);
-        return reply(tg, message.chat.id, '✅ Source deleted.');
+        const removed = await purgeSourceItems(store, args[0]);
+        return reply(tg, message.chat.id, `✅ Source deleted. Removed ${removed} queued item(s).`);
       }
       case '/autopublish': {
         const mode = (args[0] || '').toLowerCase();
@@ -189,7 +198,8 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       }
       case '/scan': {
         const stats = await scan(store, tg, env);
-        return reply(tg, message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
+        if (stats.skipped) return reply(tg, message.chat.id, '⏳ A scan is already running. Please try again shortly.');
+        return reply(tg, message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates || 0} duplicates, ${stats.errors.length} errors.`);
       }
       case '/market': {
         try {
@@ -208,7 +218,12 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
         return reply(tg, message.chat.id, buildAiLog(await store.listItems(), limit));
       }
       case '/queue': {
-        const drafts = (await store.listItems()).filter((i) => i.status === 'draft').sort((a, b) => b.id - a.id).slice(0, 5);
+        const sources = await store.getSources();
+        const activeSourceIds = new Set(sources.filter((source) => source.active !== false).map((source) => source.id));
+        const drafts = (await store.listItems())
+          .filter((item) => item.status === 'draft' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId)))
+          .sort((a, b) => b.id - a.id)
+          .slice(0, 5);
         if (drafts.length === 0) return reply(tg, message.chat.id, '📭 Draft queue is empty.');
         for (const item of drafts) {
           await reply(tg, message.chat.id, `📝 Draft #${item.id} — ${item.title}\n\n${item.post || ''}`, { reply_markup: approvalKeyboard(item.id) });
@@ -236,6 +251,12 @@ export async function handleCallback(store, tg, env, query) {
     return answer(`❌ Draft #${itemId} rejected`);
   }
   if (item.status === 'published') return answer('✅ This news was already published.');
+  if (item.sourceId !== 'forward') {
+    const sources = await store.getSources();
+    if (!sources.some((source) => source.id === item.sourceId && source.active !== false)) {
+      return answer('❌ This source is no longer active');
+    }
+  }
   const channelId = await store.getSetting('channel_id', null);
   if (channelId === null) return answer('❌ Set the channel first (/setchannel)');
   const channelUsername = await resolveChannelUsername(store, tg, channelId);

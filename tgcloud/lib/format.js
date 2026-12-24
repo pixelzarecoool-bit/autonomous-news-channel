@@ -6,7 +6,7 @@ Format rules:
 - Write in natural, fluent, friendly Persian.
 - Start with 1 to 3 relevant emojis or flags that match the news (for example 🚨 for breaking news, 🇺🇸💥🇮🇷 for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space — never on a separate line. Never use more than 3 emojis.
 - First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags). Rewrite the headline in a friendly, attention-triggering Telegram style — do NOT copy the original feed title.
-- Length: about 75% of posts must be ONLY the emoji + bold headline. The other ~25% must be the headline plus ONE really brief paragraph (1-2 short sentences) that continues the hook in the same informal, attention-triggering tone. Decide per item from the content. Never add analysis, opinions or extra sections.
+- Post structure: first the emoji + bold headline, then one empty line, then ONE really brief friendly paragraph (1-2 short sentences) explaining the feed/news in the same informal, attention-triggering Telegram style. Do not return headline-only posts. Never add analysis, opinions or extra sections.
 - Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
 
 Importance rules:
@@ -25,7 +25,7 @@ export function buildPrompt(item) {
   return `${source}${profile}${link}Headline: ${item.title}\n\nContent:\n${item.content || '(no content provided)'}`;
 }
 
-export function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true, signatureBlankLine = false }) {
+export function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true, signatureBlankLine = true }) {
   const body = sanitizeHtml(normalizePost(post || title || ''));
   const sourceLine = includeSource && sourceLabel ? `\n\nمنبع: ${sourceLabel}` : '';
   const text = directionSafe(`${body}${sourceLine}`);

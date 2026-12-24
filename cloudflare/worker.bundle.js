@@ -43,6 +43,7 @@ var DEFAULTS = {
   feedItemLimit: 10,
   llmRequestDelayMs: 1e3,
   llmProviderRetryDelayMs: 1e3,
+  storyDedupWindowMs: 3 * 24 * 3600 * 1e3,
   staleItemMaxAgeMs: 3 * 24 * 3600 * 1e3
 };
 
@@ -82,6 +83,10 @@ function createStore(env) {
     const expired = await getSetting(`expired:${guid}`, false);
     return expired ? { guid, status: "expired" } : null;
   }
+  async function getExpiredKeys() {
+    const { results } = await DB.prepare("SELECT key FROM settings WHERE key LIKE 'expired:%'").all();
+    return results.map((row) => row.key.slice("expired:".length));
+  }
   async function getItemById(id) {
     const row = await DB.prepare("SELECT id, data FROM items WHERE id = ?").bind(id).first();
     return row ? rowToItem(row) : null;
@@ -99,7 +104,20 @@ function createStore(env) {
   async function deleteItem(id) {
     await DB.prepare("DELETE FROM items WHERE id = ?").bind(id).run();
   }
-  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getItemById, createItem, updateItem, deleteItem };
+  async function acquireScanLock(ttlMs = 10 * 60 * 1e3) {
+    const owner = crypto.randomUUID();
+    const value = JSON.stringify({ owner, expiresAt: Date.now() + ttlMs });
+    const result = await DB.prepare(`
+      INSERT INTO settings (key, value) VALUES ('scan_lock', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      WHERE json_extract(settings.value, '$.expiresAt') <= ?
+    `).bind(value, Date.now()).run();
+    return result.meta.changes > 0 ? owner : null;
+  }
+  async function releaseScanLock(owner) {
+    await DB.prepare("DELETE FROM settings WHERE key = 'scan_lock' AND json_extract(value, '$.owner') = ?").bind(owner).run();
+  }
+  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getExpiredKeys, getItemById, createItem, updateItem, deleteItem, acquireScanLock, releaseScanLock };
 }
 
 // cloudflare/src/telegram.js
@@ -277,7 +295,7 @@ Format rules:
 - Write in natural, fluent, friendly Persian.
 - Start with 1 to 3 relevant emojis or flags that match the news (for example \u{1F6A8} for breaking news, \u{1F1FA}\u{1F1F8}\u{1F4A5}\u{1F1EE}\u{1F1F7} for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space \u2014 never on a separate line. Never use more than 3 emojis.
 - First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags). Rewrite the headline in a friendly, attention-triggering Telegram style \u2014 do NOT copy the original feed title.
-- Length: about 75% of posts must be ONLY the emoji + bold headline. The other ~25% must be the headline plus ONE really brief paragraph (1-2 short sentences) that continues the hook in the same informal, attention-triggering tone. Decide per item from the content. Never add analysis, opinions or extra sections.
+- Post structure: first the emoji + bold headline, then one empty line, then ONE really brief friendly paragraph (1-2 short sentences) explaining the feed/news in the same informal, attention-triggering Telegram style. Do not return headline-only posts. Never add analysis, opinions or extra sections.
 - Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
 
 Importance rules:
@@ -300,7 +318,7 @@ function buildPrompt(item) {
 Content:
 ${item.content || "(no content provided)"}`;
 }
-function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true, signatureBlankLine = false }) {
+function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true, signatureBlankLine = true }) {
   const body = sanitizeHtml(normalizePost(post || title || ""));
   const sourceLine = includeSource && sourceLabel ? `
 
@@ -482,6 +500,139 @@ function isStaleItem(item, now, maxAgeMs) {
   return Number.isFinite(createdAt) && createdAt <= now - maxAgeMs;
 }
 
+// tgcloud/lib/dedup.js
+var DEFAULT_DEDUP_WINDOW_MS = 3 * 24 * 60 * 60 * 1e3;
+var STOPWORDS = /* @__PURE__ */ new Set([
+  "\u0648",
+  "\u062F\u0631",
+  "\u0628\u0647",
+  "\u0627\u0632",
+  "\u06A9\u0647",
+  "\u0627\u06CC\u0646",
+  "\u0622\u0646",
+  "\u0628\u0627",
+  "\u0628\u0631",
+  "\u0628\u0631\u0627\u06CC",
+  "\u0627\u0633\u062A",
+  "\u0634\u062F",
+  "\u0634\u062F\u0646\u062F",
+  "\u0647\u0627",
+  "\u0647\u0627\u06CC",
+  "\u06CC\u06A9",
+  "a",
+  "an",
+  "the",
+  "of",
+  "to",
+  "in",
+  "on",
+  "for",
+  "with",
+  "is",
+  "are",
+  "was",
+  "were",
+  "by",
+  "at",
+  "as"
+]);
+function normalizeDedupText(value) {
+  return stripHtml(String(value || "")).toLowerCase().replace(/[يى]/g, "\u06CC").replace(/ك/g, "\u06A9").replace(/[آأإ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/[\u064B-\u0652\u0670]/g, "").replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
+}
+function isTrackingParam(key) {
+  return /^(utm_|at_|fbclid$|gclid$|mc_cid$|mc_eid$|spm$|cmpid$)/i.test(key);
+}
+function canonicalUrl(value) {
+  const cleaned = cleanUrl(value);
+  if (!cleaned) return "";
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return cleaned;
+    parsed.protocol = "https:";
+    parsed.hostname = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (parsed.hostname === "telegram.me") parsed.hostname = "t.me";
+    parsed.hash = "";
+    const params = [...parsed.searchParams.entries()].filter(([key]) => !isTrackingParam(key)).sort(([aKey, aValue], [bKey, bValue]) => aKey.localeCompare(bKey) || aValue.localeCompare(bValue));
+    parsed.search = "";
+    for (const [key, val] of params) parsed.searchParams.append(key, val);
+    const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+    return `${parsed.protocol}//${parsed.host}${pathname}${parsed.search}`;
+  } catch {
+    return cleaned;
+  }
+}
+function dedupMetadata(item) {
+  const url = canonicalUrl(item?.url || item?.link);
+  const title = normalizeDedupText(item?.title);
+  const content = normalizeDedupText(item?.content);
+  return {
+    ...url ? { url: `url:${hashText(url)}` } : {},
+    ...title ? { title: `title:${hashText(title)}` } : {},
+    ...content ? { content: `content:${hashText(content)}` } : {}
+  };
+}
+function permanentDedupKeys(item) {
+  const keys = item?.guid ? [String(item.guid)] : [];
+  const urlKey = item?.dedup?.url || item?.raw?.dedup?.url || dedupMetadata(item).url;
+  if (urlKey) keys.push(urlKey);
+  return [...new Set(keys)];
+}
+function itemTime(item) {
+  const raw = item?.feedPublishedAt || item?.raw?.feedPublishedAt || item?.published || item?.createdAt;
+  if (raw instanceof Date) return raw.getTime();
+  if (typeof raw === "number") return raw;
+  const parsed = Date.parse(raw || "");
+  return Number.isFinite(parsed) ? parsed : null;
+}
+function withinWindow(candidate, existing, now, windowMs) {
+  const candidateTime = itemTime(candidate) ?? now;
+  const existingTime = itemTime(existing) ?? candidateTime;
+  return Math.abs(candidateTime - existingTime) <= windowMs;
+}
+function tokenSet(text) {
+  const normalized = normalizeDedupText(text);
+  if (!normalized) return /* @__PURE__ */ new Set();
+  const words = normalized.split(" ").filter((word) => word.length > 1 && !STOPWORDS.has(word));
+  return new Set(words.length > 0 ? words : normalized.split(" ").filter(Boolean));
+}
+function similarity(left, right) {
+  const a = normalizeDedupText(left);
+  const b = normalizeDedupText(right);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const leftTokens = tokenSet(a);
+  const rightTokens = tokenSet(b);
+  if (leftTokens.size === 0 || rightTokens.size === 0) return 0;
+  let intersection = 0;
+  for (const token of leftTokens) if (rightTokens.has(token)) intersection += 1;
+  return 2 * intersection / (leftTokens.size + rightTokens.size);
+}
+function findDuplicate(candidate, items, { now = Date.now(), windowMs = DEFAULT_DEDUP_WINDOW_MS } = {}) {
+  if (!Array.isArray(items)) return null;
+  const candidateGuid = candidate?.guid ? String(candidate.guid) : null;
+  const candidateUrlKey = candidate?.dedup?.url || candidate?.raw?.dedup?.url || dedupMetadata(candidate).url;
+  const candidateTitle = normalizeDedupText(candidate?.title);
+  const candidateContent = normalizeDedupText(candidate?.content);
+  for (const existing of items) {
+    if (!existing || existing === candidate) continue;
+    if (candidateGuid && existing.guid && candidateGuid === String(existing.guid)) return existing;
+    const existingUrlKey = existing?.dedup?.url || existing?.raw?.dedup?.url || dedupMetadata(existing).url;
+    if (candidateUrlKey && existingUrlKey && candidateUrlKey === existingUrlKey) return existing;
+    if (!withinWindow(candidate, existing, now, windowMs)) continue;
+    const existingTitle = normalizeDedupText(existing.title);
+    const existingContent = normalizeDedupText(existing.content);
+    const titleEqual = candidateTitle && existingTitle && candidateTitle === existingTitle;
+    const contentEqual = candidateContent && existingContent && candidateContent === existingContent;
+    if (contentEqual) return existing;
+    const contentScore = similarity(candidateContent, existingContent);
+    if (titleEqual && (!candidateContent || !existingContent || contentScore >= 0.2)) return existing;
+    const titleScore = similarity(candidateTitle, existingTitle);
+    if (titleScore >= 0.88 && (!candidateContent || !existingContent || contentScore >= 0.35)) return existing;
+    if (contentScore >= 0.9 && titleScore >= 0.25) return existing;
+  }
+  return null;
+}
+
 // cloudflare/src/channel.js
 async function fetchUsername(tg, chatId) {
   try {
@@ -525,6 +676,35 @@ async function notifyAdmins(store, tg, text, replyMarkup) {
     }
   }
 }
+async function markItemExpired(store, item) {
+  for (const key of permanentDedupKeys(item)) {
+    await store.setSetting(`expired:${key}`, true);
+  }
+}
+async function removeItem(store, item) {
+  await markItemExpired(store, item);
+  await store.deleteItem(item.id);
+}
+async function purgeSourceItems(store, sourceId) {
+  const items = await store.listItems();
+  let removed = 0;
+  for (const item of items) {
+    if (item.sourceId !== sourceId || item.status === "published") continue;
+    await removeItem(store, item);
+    removed += 1;
+  }
+  return removed;
+}
+async function cleanupInactiveSourceItems(store, knownSourceIds) {
+  const items = await store.listItems();
+  let removed = 0;
+  for (const item of items) {
+    if (item.sourceId === "forward" || knownSourceIds.has(item.sourceId) || item.status === "published") continue;
+    await removeItem(store, item);
+    removed += 1;
+  }
+  return removed;
+}
 async function resolveImage(item) {
   if (item.imageUrl || !item.url) return;
   try {
@@ -552,6 +732,10 @@ function shouldPublishDirectly({ item, autoPublish, channelId }) {
 }
 async function processItem(store, tg, env, item) {
   if (item.status !== "new") return "skipped";
+  if (item.sourceId !== "forward") {
+    const sources = await store.getSources();
+    if (!sources.some((source) => source.id === item.sourceId && source.active !== false)) return "skipped";
+  }
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log("no LLM keys configured, leaving item new", { itemId: item.id });
@@ -603,21 +787,31 @@ async function cleanupStaleItems(store, now = Date.now()) {
   const stale = items.filter((item) => isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs));
   let cleaned = 0;
   for (const item of stale) {
-    if (item.guid) await store.setSetting(`expired:${item.guid}`, true);
-    await store.deleteItem(item.id);
+    await removeItem(store, item);
     cleaned += 1;
   }
   return cleaned;
 }
-async function scan(store, tg, env) {
+async function scanUnlocked(store, tg, env) {
   let cleaned = 0;
   try {
     cleaned = await cleanupStaleItems(store);
   } catch (e) {
     console.error("stale item cleanup failed", { error: e.message });
   }
-  const stats = { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, errors: [] };
-  const sources = (await store.getSources()).filter((s) => s.type === "rss" && s.active !== false);
+  const allSources = await store.getSources();
+  const knownSourceIds = new Set(allSources.map((source) => source.id));
+  let inactiveCleaned = 0;
+  try {
+    inactiveCleaned = await cleanupInactiveSourceItems(store, knownSourceIds);
+  } catch (e) {
+    console.error("inactive source cleanup failed", { error: e.message });
+  }
+  const sources = allSources.filter((source) => source.type === "rss" && source.active !== false);
+  const stats = { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, inactiveCleaned, duplicates: 0, errors: [] };
+  const existingItems = await store.listItems();
+  const expiredKeys = new Set(typeof store.getExpiredKeys === "function" ? await store.getExpiredKeys() : []);
+  const now = Date.now();
   for (const source of sources) {
     try {
       const res = await fetch(source.url);
@@ -626,10 +820,8 @@ async function scan(store, tg, env) {
       const feedItems = parseFeed(xml, { limit: DEFAULTS.feedItemLimit });
       stats.fetched += feedItems.length;
       for (const feedItem of feedItems) {
-        const guid = itemGuid(feedItem, source.id);
-        if (await store.getItemByGuid(guid)) continue;
-        await store.createItem({
-          guid,
+        const candidate = {
+          guid: itemGuid(feedItem, source.id),
           sourceId: source.id,
           sourceName: source.name,
           sourceLabel: source.label || source.name,
@@ -638,10 +830,28 @@ async function scan(store, tg, env) {
           url: cleanUrl(feedItem.link),
           content: feedItem.content || "",
           imageUrl: feedItem.image || null,
+          feedPublishedAt: feedItem.published || null,
           status: "new",
           retries: 0,
           createdAt: (/* @__PURE__ */ new Date()).toISOString()
-        });
+        };
+        candidate.dedup = dedupMetadata(candidate);
+        const permanentKeys = permanentDedupKeys(candidate);
+        if (permanentKeys.some((key) => expiredKeys.has(key))) {
+          stats.duplicates += 1;
+          continue;
+        }
+        const duplicate = findDuplicate(candidate, existingItems, { now, windowMs: DEFAULTS.storyDedupWindowMs });
+        if (duplicate) {
+          stats.duplicates += 1;
+          for (const key of permanentKeys) {
+            expiredKeys.add(key);
+            await store.setSetting(`expired:${key}`, true);
+          }
+          continue;
+        }
+        const created = await store.createItem(candidate);
+        existingItems.push(created);
         stats.inserted += 1;
       }
     } catch (e) {
@@ -649,7 +859,8 @@ async function scan(store, tg, env) {
       console.error("feed fetch failed", { source: source.url, error: e.message });
     }
   }
-  const pending = (await store.listItems()).filter((i) => i.status === "new").sort((a, b) => a.id - b.id).slice(0, DEFAULTS.pendingPerScan);
+  const activeSourceIds = new Set(sources.map((source) => source.id));
+  const pending = (await store.listItems()).filter((item) => item.status === "new" && (item.sourceId === "forward" || activeSourceIds.has(item.sourceId))).sort((a, b) => a.id - b.id).slice(0, DEFAULTS.pendingPerScan);
   for (let index = 0; index < pending.length; index += 1) {
     const item = pending[index];
     if (index > 0) await new Promise((resolve) => setTimeout(resolve, DEFAULTS.llmRequestDelayMs));
@@ -662,18 +873,36 @@ async function scan(store, tg, env) {
   }
   const notices = [];
   if (stats.cleaned > 0) notices.push(`\u{1F9F9} Removed ${stats.cleaned} stale item(s) older than 3 days.`);
+  if (stats.inactiveCleaned > 0) notices.push(`\u{1F5D1} Removed ${stats.inactiveCleaned} item(s) from inactive sources.`);
+  if (stats.duplicates > 0) notices.push(`\u{1F9E9} Skipped ${stats.duplicates} duplicate(s).`);
   if (stats.rateLimited) notices.push(`\u26A0\uFE0F ${explainError("HTTP 429")}`);
   for (const error of stats.errors) notices.push(`\u274C Feed: ${error}`);
   for (const item of pending) {
     if (item.status === "failed") notices.push(`\u274C Item #${item.id}: ${item.error} \u2014 ${explainError(item.error)}`);
   }
   if (notices.length > 0) {
-    await notifyAdmins(store, tg, `\u{1F4CA} Scan report \u2014 ${stats.inserted} new, ${stats.processed} processed
+    await notifyAdmins(store, tg, `\u{1F4CA} Scan report \u2014 ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates
 
 ${notices.join("\n")}`);
   }
   await store.setSetting("last_scan", stats);
   return stats;
+}
+async function scan(store, tg, env) {
+  if (typeof store.acquireScanLock !== "function") return scanUnlocked(store, tg, env);
+  const owner = await store.acquireScanLock();
+  if (!owner) {
+    return { time: (/* @__PURE__ */ new Date()).toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned: 0, inactiveCleaned: 0, duplicates: 0, errors: [], skipped: true };
+  }
+  try {
+    return await scanUnlocked(store, tg, env);
+  } finally {
+    try {
+      await store.releaseScanLock(owner);
+    } catch (e) {
+      console.warn("scan lock release failed", { error: e.message });
+    }
+  }
 }
 
 // cloudflare/src/market.js
@@ -944,7 +1173,7 @@ Last scan: ${last ? `${last.time} \u2014 new: ${last.inserted}, errors: ${last.e
     const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? "unknown"}:${origin.message_id ?? message.message_id}`;
     const guid = `fwd:${hashText(originKey)}`;
     if (await store.getItemByGuid(guid)) return reply(tg, message.chat.id, "\u{1F501} This post was already registered.");
-    const item = await store.createItem({
+    const candidate = {
       guid,
       sourceId: "forward",
       sourceName: origin.chat?.title || origin.sender_chat?.title || "Forwarded message",
@@ -957,7 +1186,14 @@ Last scan: ${last ? `${last.time} \u2014 new: ${last.inserted}, errors: ${last.e
       status: "new",
       retries: 0,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    });
+    };
+    candidate.dedup = dedupMetadata(candidate);
+    const duplicate = findDuplicate(candidate, await store.listItems());
+    if (duplicate) {
+      await store.setSetting(`expired:${guid}`, true);
+      return reply(tg, message.chat.id, "\u{1F501} This story was already registered.");
+    }
+    const item = await store.createItem(candidate);
     const result = await processItem(store, tg, env, item);
     if (result === "rate_limited") {
       return reply(tg, message.chat.id, "\u23F3 AI provider rate limit reached. This post will be processed automatically on a later run.");
@@ -1027,7 +1263,8 @@ ${lines.join("\n\n")}`);
         const next = sources.filter((s) => s.id !== args[0]);
         if (next.length === sources.length) return reply(tg, message.chat.id, "No source with that id found. Check /sourcelist.");
         await store.setSources(next);
-        return reply(tg, message.chat.id, "\u2705 Source deleted.");
+        const removed = await purgeSourceItems(store, args[0]);
+        return reply(tg, message.chat.id, `\u2705 Source deleted. Removed ${removed} queued item(s).`);
       }
       case "/autopublish": {
         const mode = (args[0] || "").toLowerCase();
@@ -1037,7 +1274,8 @@ ${lines.join("\n\n")}`);
       }
       case "/scan": {
         const stats = await scan(store, tg, env);
-        return reply(tg, message.chat.id, `\u2705 Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
+        if (stats.skipped) return reply(tg, message.chat.id, "\u23F3 A scan is already running. Please try again shortly.");
+        return reply(tg, message.chat.id, `\u2705 Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates || 0} duplicates, ${stats.errors.length} errors.`);
       }
       case "/market": {
         try {
@@ -1060,7 +1298,9 @@ Assets: ${result.assets.join(", ")}${warnings}`);
         return reply(tg, message.chat.id, buildAiLog(await store.listItems(), limit));
       }
       case "/queue": {
-        const drafts = (await store.listItems()).filter((i) => i.status === "draft").sort((a, b) => b.id - a.id).slice(0, 5);
+        const sources = await store.getSources();
+        const activeSourceIds = new Set(sources.filter((source) => source.active !== false).map((source) => source.id));
+        const drafts = (await store.listItems()).filter((item) => item.status === "draft" && (item.sourceId === "forward" || activeSourceIds.has(item.sourceId))).sort((a, b) => b.id - a.id).slice(0, 5);
         if (drafts.length === 0) return reply(tg, message.chat.id, "\u{1F4ED} Draft queue is empty.");
         for (const item of drafts) {
           await reply(tg, message.chat.id, `\u{1F4DD} Draft #${item.id} \u2014 ${item.title}
@@ -1089,6 +1329,12 @@ async function handleCallback(store, tg, env, query) {
     return answer(`\u274C Draft #${itemId} rejected`);
   }
   if (item.status === "published") return answer("\u2705 This news was already published.");
+  if (item.sourceId !== "forward") {
+    const sources = await store.getSources();
+    if (!sources.some((source) => source.id === item.sourceId && source.active !== false)) {
+      return answer("\u274C This source is no longer active");
+    }
+  }
   const channelId = await store.getSetting("channel_id", null);
   if (channelId === null) return answer("\u274C Set the channel first (/setchannel)");
   const channelUsername = await resolveChannelUsername(store, tg, channelId);

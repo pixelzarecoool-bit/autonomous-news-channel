@@ -75,7 +75,12 @@ test('all documented providers have defaults', () => {
 test('system prompt enforces the importance output format', () => {
   assert.ok(SYSTEM_PROMPT.includes('IMPORTANCE: high|low'));
   assert.ok(SYSTEM_PROMPT.includes('POST:'));
-  assert.ok(SYSTEM_PROMPT.includes('75%'));
+  assert.ok(SYSTEM_PROMPT.includes('Do not return headline-only posts'));
+});
+
+test('buildPostText puts an empty line before the channel signature', () => {
+  const text = buildPostText({ post: '<b>تیتر</b>\n\nمتن کوتاه', title: 'T', channelUsername: '@IranLineNews', includeSource: false });
+  assert.ok(text.includes('\n\n@IranLineNews'));
 });
 
 test('default sources are well-formed rss feeds', () => {

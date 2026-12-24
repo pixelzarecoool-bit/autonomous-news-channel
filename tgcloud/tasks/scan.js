@@ -2,13 +2,29 @@ import { fetch, tasks } from 'sdk';
 import db, { eq, asc } from 'sdk/db';
 import { items } from '../schema.js';
 import { getSources, getSetting, setSetting } from '../lib/settings.js';
-import { parseFeed, itemGuid } from '../lib/rss.js';
+import { parseFeed, itemGuid, cleanUrl } from '../lib/rss.js';
 import { DEFAULTS } from '../lib/config.js';
+import { dedupMetadata, findDuplicate, permanentDedupKeys } from '../lib/dedup.js';
 
 export default async function (input, ctx) {
   const sources = await getSources();
-  const active = (Array.isArray(sources) ? sources : []).filter((s) => s.type === 'rss' && s.active !== false);
-  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, queued: 0, errors: [] };
+  const knownSourceIds = new Set(sources.map((source) => source.id));
+  const active = sources.filter((source) => source.type === 'rss' && source.active !== false);
+  const activeSourceIds = new Set(active.map((source) => source.id));
+  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, queued: 0, inactiveCleaned: 0, duplicates: 0, errors: [] };
+  const existingItems = await db.select().from(items).all();
+  const rememberExpired = async (item) => {
+    for (const key of permanentDedupKeys(item)) await setSetting(`expired:${key}`, true);
+  };
+
+  for (const item of [...existingItems]) {
+    if (item.sourceId === 'forward' || knownSourceIds.has(item.sourceId) || item.status === 'published') continue;
+    await rememberExpired(item);
+    await db.delete(items).where(eq(items.id, item.id)).run();
+    const index = existingItems.indexOf(item);
+    if (index >= 0) existingItems.splice(index, 1);
+    stats.inactiveCleaned += 1;
+  }
 
   for (const source of active) {
     try {
@@ -17,21 +33,60 @@ export default async function (input, ctx) {
       const xml = await res.text();
       const feedItems = parseFeed(xml, { limit: DEFAULTS.feedItemLimit });
       stats.fetched += feedItems.length;
-      for (const item of feedItems) {
+      for (const feedItem of feedItems) {
+        const candidate = {
+          sourceId: source.id,
+          guid: itemGuid(feedItem, source.id),
+          title: (feedItem.title || '(untitled)').slice(0, 500),
+          url: cleanUrl(feedItem.link),
+          content: feedItem.content || '',
+          status: 'new',
+          raw: {
+            sourceName: source.name,
+            published: feedItem.published || null,
+            imageUrl: feedItem.image || null,
+            feedPublishedAt: feedItem.published || null,
+          },
+        };
+        candidate.dedup = dedupMetadata(candidate);
+        candidate.raw.dedup = candidate.dedup;
+        const permanentKeys = permanentDedupKeys(candidate);
+        let expired = false;
+        for (const key of permanentKeys) {
+          if (await getSetting(`expired:${key}`, false)) {
+            expired = true;
+            break;
+          }
+        }
+        if (expired) {
+          stats.duplicates += 1;
+          continue;
+        }
+        const duplicate = findDuplicate(candidate, existingItems, { windowMs: DEFAULTS.storyDedupWindowMs });
+        if (duplicate) {
+          stats.duplicates += 1;
+          for (const key of permanentKeys) await setSetting(`expired:${key}`, true);
+          continue;
+        }
         const rows = await db.insert(items)
           .values({
-            sourceId: source.id,
-            guid: itemGuid(item, source.id),
-            title: (item.title || '(untitled)').slice(0, 500),
-            url: item.link || null,
-            content: item.content || '',
+            sourceId: candidate.sourceId,
+            guid: candidate.guid,
+            title: candidate.title,
+            url: candidate.url,
+            content: candidate.content,
             status: 'new',
-            raw: { sourceName: source.name, published: item.published || null, imageUrl: item.image || null },
+            raw: candidate.raw,
           })
           .onConflictDoNothing({ target: items.guid })
           .returning({ id: items.id })
           .run();
-        if (rows.length > 0) stats.inserted++;
+        if (rows.length > 0) {
+          stats.inserted += 1;
+          existingItems.push({ ...candidate, id: rows[0].id });
+        } else {
+          stats.duplicates += 1;
+        }
       }
     } catch (e) {
       stats.errors.push(`${source.name || source.url}: ${e.message}`);
@@ -39,11 +94,12 @@ export default async function (input, ctx) {
     }
   }
 
-  const pending = await db.select().from(items)
+  const pending = (await db.select().from(items)
     .where(eq(items.status, 'new'))
     .orderBy(asc(items.id))
-    .limit(DEFAULTS.pendingPerScan)
-    .all();
+    .all())
+    .filter((item) => item.sourceId === 'forward' || activeSourceIds.has(item.sourceId))
+    .slice(0, DEFAULTS.pendingPerScan);
   for (const item of pending) {
     await tasks.enqueue('process', { itemId: item.id });
     stats.queued++;

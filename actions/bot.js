@@ -10,6 +10,7 @@ import { generatePost } from '../tgcloud/lib/llm.js';
 import { DEFAULT_SOURCES, DEFAULTS, mergeSources } from '../tgcloud/lib/config.js';
 import { isStaleItem } from '../tgcloud/lib/items.js';
 import { buildAiLog } from '../tgcloud/lib/aiLog.js';
+import { dedupMetadata, findDuplicate, permanentDedupKeys } from '../tgcloud/lib/dedup.js';
 
 const STATE_PATH = process.env.STATE_PATH || 'state/state.json';
 const DRY_RUN = process.env.DRY_RUN === '1';
@@ -46,6 +47,7 @@ function defaultState() {
     items: {},
     expiredGuids: {},
     lastScan: null,
+    scanLock: null,
   };
 }
 
@@ -96,6 +98,50 @@ async function notifyAdmins(state, text, replyMarkup) {
       console.warn('notifyAdmins failed', { chatId: id, error: e.message });
     }
   }
+}
+
+function acquireScanLock(state) {
+  const now = Date.now();
+  if (state.scanLock && state.scanLock.expiresAt > now) return null;
+  const owner = `${process.pid}:${now}:${Math.random().toString(36).slice(2)}`;
+  state.scanLock = { owner, expiresAt: now + 10 * 60 * 1000 };
+  return owner;
+}
+
+function releaseScanLock(state, owner) {
+  if (state.scanLock?.owner === owner) state.scanLock = null;
+}
+
+function markItemExpired(state, item) {
+  if (!state.expiredGuids) state.expiredGuids = {};
+  for (const key of permanentDedupKeys(item)) state.expiredGuids[key] = true;
+}
+
+function removeItem(state, guid) {
+  const item = state.items[guid];
+  if (!item) return;
+  markItemExpired(state, item);
+  delete state.items[guid];
+}
+
+function purgeSourceItems(state, sourceId) {
+  let removed = 0;
+  for (const [guid, item] of Object.entries(state.items)) {
+    if (item.sourceId !== sourceId || item.status === 'published') continue;
+    removeItem(state, guid);
+    removed += 1;
+  }
+  return removed;
+}
+
+function cleanupInactiveSourceItems(state, knownSourceIds) {
+  let removed = 0;
+  for (const [guid, item] of Object.entries(state.items)) {
+    if (item.sourceId === 'forward' || knownSourceIds.has(item.sourceId) || item.status === 'published') continue;
+    removeItem(state, guid);
+    removed += 1;
+  }
+  return removed;
 }
 
 async function fetchBytes(url) {
@@ -170,6 +216,7 @@ export function shouldPublishDirectly({ item, autoPublish, channelId }) {
 
 async function processItem(state, item) {
   if (item.status !== 'new') return 'skipped';
+  if (item.sourceId !== 'forward' && !state.sources.some((source) => source.id === item.sourceId && source.active !== false)) return 'skipped';
   const providers = llmProvidersFromEnv();
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
@@ -208,18 +255,20 @@ async function processItem(state, item) {
   return 'done';
 }
 
-async function scan(state) {
+async function scanUnlocked(state) {
   const now = Date.now();
   if (!state.expiredGuids) state.expiredGuids = {};
   let cleaned = 0;
   for (const [guid, item] of Object.entries(state.items)) {
     if (!isStaleItem(item, now, DEFAULTS.staleItemMaxAgeMs)) continue;
-    if (item.guid) state.expiredGuids[item.guid] = true;
-    delete state.items[guid];
+    removeItem(state, guid);
     cleaned += 1;
   }
-  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, errors: [] };
+  const knownSourceIds = new Set(state.sources.map((source) => source.id));
+  const inactiveCleaned = cleanupInactiveSourceItems(state, knownSourceIds);
+  const stats = { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned, inactiveCleaned, duplicates: 0, errors: [] };
   const active = state.sources.filter((s) => s.type === 'rss' && s.active !== false);
+  const existingItems = Object.values(state.items);
   for (const source of active) {
     try {
       const res = await fetch(source.url);
@@ -227,25 +276,38 @@ async function scan(state) {
       const xml = await res.text();
       const feedItems = parseFeed(xml, { limit: DEFAULTS.feedItemLimit });
       stats.fetched += feedItems.length;
-      for (const item of feedItems) {
-        const guid = itemGuid(item, source.id);
-        if (state.items[guid] || state.expiredGuids?.[guid]) continue;
-        const id = state.nextItemId++;
-        state.items[guid] = {
-          id,
-          guid,
+      for (const feedItem of feedItems) {
+        const candidate = {
+          guid: itemGuid(feedItem, source.id),
           sourceId: source.id,
           sourceName: source.name,
           sourceLabel: source.label || source.name,
           sourceProfile: source.profile || null,
-          title: (item.title || '(untitled)').slice(0, 500),
-          url: cleanUrl(item.link),
-          content: item.content || '',
-          imageUrl: item.image || null,
+          title: (feedItem.title || '(untitled)').slice(0, 500),
+          url: cleanUrl(feedItem.link),
+          content: feedItem.content || '',
+          imageUrl: feedItem.image || null,
+          feedPublishedAt: feedItem.published || null,
           status: 'new',
           retries: 0,
           createdAt: new Date().toISOString(),
         };
+        candidate.dedup = dedupMetadata(candidate);
+        const permanentKeys = permanentDedupKeys(candidate);
+        if (permanentKeys.some((key) => state.expiredGuids?.[key])) {
+          stats.duplicates += 1;
+          continue;
+        }
+        const duplicate = findDuplicate(candidate, existingItems, { now, windowMs: DEFAULTS.storyDedupWindowMs });
+        if (duplicate) {
+          stats.duplicates += 1;
+          for (const key of permanentKeys) state.expiredGuids[key] = true;
+          continue;
+        }
+        const id = state.nextItemId++;
+        candidate.id = id;
+        state.items[candidate.guid] = candidate;
+        existingItems.push(candidate);
         stats.inserted += 1;
       }
     } catch (e) {
@@ -253,8 +315,9 @@ async function scan(state) {
       console.error('feed fetch failed', { source: source.url, error: e.message });
     }
   }
+  const activeSourceIds = new Set(active.map((source) => source.id));
   const pending = Object.values(state.items)
-    .filter((i) => i.status === 'new')
+    .filter((item) => item.status === 'new' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId)))
     .sort((a, b) => a.id - b.id)
     .slice(0, DEFAULTS.pendingPerScan);
   for (let index = 0; index < pending.length; index += 1) {
@@ -269,16 +332,30 @@ async function scan(state) {
   }
   const notices = [];
   if (stats.cleaned > 0) notices.push(`🧹 Removed ${stats.cleaned} stale item(s) older than 3 days.`);
+  if (stats.inactiveCleaned > 0) notices.push(`🗑 Removed ${stats.inactiveCleaned} item(s) from inactive sources.`);
+  if (stats.duplicates > 0) notices.push(`🧩 Skipped ${stats.duplicates} duplicate(s).`);
   if (stats.rateLimited) notices.push(`⚠️ ${explainError('HTTP 429')}`);
   for (const error of stats.errors) notices.push(`❌ Feed: ${error}`);
   for (const item of pending) {
     if (item.status === 'failed') notices.push(`❌ Item #${item.id}: ${item.error} — ${explainError(item.error)}`);
   }
   if (notices.length > 0) {
-    await notifyAdmins(state, `📊 Scan report — ${stats.inserted} new, ${stats.processed} processed\n\n${notices.join('\n')}`);
+    await notifyAdmins(state, `📊 Scan report — ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates} duplicates\n\n${notices.join('\n')}`);
   }
   state.lastScan = stats;
   return stats;
+}
+
+async function scan(state) {
+  const owner = acquireScanLock(state);
+  if (!owner) {
+    return { time: new Date().toISOString(), fetched: 0, inserted: 0, processed: 0, cleaned: 0, inactiveCleaned: 0, duplicates: 0, errors: [], skipped: true };
+  }
+  try {
+    return await scanUnlocked(state);
+  } finally {
+    releaseScanLock(state, owner);
+  }
 }
 
 async function reply(chatId, text, extra = {}) {
@@ -357,9 +434,7 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
     const originKey = `${origin.type}:${origin.chat?.id ?? origin.from?.id ?? 'unknown'}:${origin.message_id ?? message.message_id}`;
     const guid = `fwd:${hashText(originKey)}`;
     if (state.items[guid] || state.expiredGuids?.[guid]) return reply(message.chat.id, '🔁 This post was already registered.');
-    const id = state.nextItemId++;
-    state.items[guid] = {
-      id,
+    const candidate = {
       guid,
       sourceId: 'forward',
       sourceName: origin.chat?.title || origin.sender_chat?.title || 'Forwarded message',
@@ -373,6 +448,14 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       retries: 0,
       createdAt: new Date().toISOString(),
     };
+    candidate.dedup = dedupMetadata(candidate);
+    const duplicate = findDuplicate(candidate, Object.values(state.items));
+    if (duplicate) {
+      state.expiredGuids[guid] = true;
+      return reply(message.chat.id, '🔁 This story was already registered.');
+    }
+    candidate.id = state.nextItemId++;
+    state.items[guid] = candidate;
     const result = await processItem(state, state.items[guid]);
     if (result === 'rate_limited') {
       return reply(message.chat.id, '⏳ AI provider rate limit reached. This post will be processed automatically on a later run.');
@@ -436,7 +519,8 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
         const before = state.sources.length;
         state.sources = state.sources.filter((s) => s.id !== args[0]);
         if (state.sources.length === before) return reply(message.chat.id, 'No source with that id found. Check /sourcelist.');
-        return reply(message.chat.id, '✅ Source deleted.');
+        const removed = purgeSourceItems(state, args[0]);
+        return reply(message.chat.id, `✅ Source deleted. Removed ${removed} queued item(s).`);
       }
       case '/autopublish': {
         const mode = (args[0] || '').toLowerCase();
@@ -448,7 +532,8 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
       }
       case '/scan': {
         const stats = await scan(state);
-        return reply(message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.errors.length} errors.`);
+        if (stats.skipped) return reply(message.chat.id, '⏳ A scan is already running. Please try again shortly.');
+        return reply(message.chat.id, `✅ Scan done: ${stats.inserted} new, ${stats.processed} processed, ${stats.duplicates || 0} duplicates, ${stats.errors.length} errors.`);
       }
       case '/ailog': {
         const limit = args[0] === undefined ? 10 : Number(args[0]);
@@ -458,7 +543,11 @@ Last scan: ${last ? `${last.time} — new: ${last.inserted}, errors: ${last.erro
         return reply(message.chat.id, buildAiLog(Object.values(state.items), limit));
       }
       case '/queue': {
-        const drafts = Object.values(state.items).filter((i) => i.status === 'draft').sort((a, b) => b.id - a.id).slice(0, 5);
+        const activeSourceIds = new Set(state.sources.filter((source) => source.active !== false).map((source) => source.id));
+        const drafts = Object.values(state.items)
+          .filter((item) => item.status === 'draft' && (item.sourceId === 'forward' || activeSourceIds.has(item.sourceId)))
+          .sort((a, b) => b.id - a.id)
+          .slice(0, 5);
         if (drafts.length === 0) return reply(message.chat.id, '📭 Draft queue is empty.');
         for (const item of drafts) {
           await reply(message.chat.id, `📝 Draft #${item.id} — ${item.title}\n\n${item.post || ''}`, { reply_markup: approvalKeyboard(item.id) });
@@ -484,6 +573,9 @@ async function handleCallback(state, query) {
     return answer(`❌ Draft #${itemId} rejected`);
   }
   if (item.status === 'published') return answer('✅ This news was already published.');
+  if (item.sourceId !== 'forward' && !state.sources.some((source) => source.id === item.sourceId && source.active !== false)) {
+    return answer('❌ This source is no longer active');
+  }
   if (state.channelId === null) return answer('❌ Set the channel first (/setchannel)');
   try {
     await publishItem(state, item);
@@ -525,6 +617,9 @@ async function main() {
   } else if (command === 'publish' && arg) {
     const item = Object.values(state.items).find((i) => i.id === Number(arg));
     if (!item) throw new Error(`item ${arg} not found`);
+    if (item.sourceId !== 'forward' && !state.sources.some((source) => source.id === item.sourceId && source.active !== false)) {
+      throw new Error(`source ${item.sourceId} is not active`);
+    }
     await publishItem(state, item);
     item.status = 'published';
     item.publishedAt = new Date().toISOString();

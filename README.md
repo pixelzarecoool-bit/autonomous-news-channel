@@ -11,12 +11,13 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 
 ## What it does
 
-- Scans RSS sources every 30 min (cron) and ingests forwarded posts on demand; unapproved items older than **3 days** are automatically removed while published history and deduplication tombstones are preserved
+- Scans RSS sources every 30 min (cron) and ingests forwarded posts on demand; canonical URL and story-level deduplication prevents repeat ingestion, while unapproved items older than **3 days** are removed with permanent GUID/URL tombstones
+- Deleting a source also removes its queued items and prevents old drafts from being published; published history is preserved
 - AI rewrites each story in fluent Persian and rates **importance** against the Iran Line beat
 - **Auto-publishes** high-importance beat-matching news; everything else goes to **`/queue`** with approve/reject buttons
-- Post format: 1–3 inline emojis/flags, HTML `<b>` headline (renders in Telegram), mostly **headline-only** with a 75/25 headline/brief-paragraph mix (no analysis), minimal `منبع: <label>` text (**no source links or buttons**), `@IranLineNews` signature, and **photos** when images are found in the feed or via `og:image`
+- Post format: 1–3 inline emojis/flags, HTML `<b>` headline, an empty line, **one brief friendly paragraph**, another empty line, minimal `منبع: <label>` text when enabled (**no source links or buttons**), and the `@IranLineNews` signature; **photos** are included when images are found
 - Strict **admin-only** access; slash command menu; RTL-safe Persian/English text (bot interactions in English, posts in Persian); **`/ailog`** tracks each AI-generated post’s provider, model, and publication outcome
-- Telegram-only sources via **forwarding** (text, photos and videos; permanent cooperative channel ingestion via `channel_post` is planned), or **RSS mirrors** via `/addsource`
+- Telegram-only sources via **forwarding** (text, photos and videos; permanent cooperative channel ingestion via `channel_post` is planned), or **RSS mirrors** via `/addsource`. See [source research](docs/SOURCES.md) for tested feeds and the safe draft-only rollout
 - Sources carry **priorities**: international/Middle East outlets higher, state Iranian outlets lower, tech never auto-publishes
 - **Market reports** (deterministic template, no AI needed): scheduled 5× daily at **11:30 / 14:30 / 17:30 / 20:30 / 23:30 Tehran time** — dollar, Tether, gold (18k gram), Emami coin, Bitcoin and Brent oil with **24h change %**, a fully bold 💰 title and bold ticker names, 🟢/🔴 circles plus ➖ for unchanged, Persian digits, spaced layout, **no source line**. Admin can post one instantly with **`/market`**
 
@@ -27,6 +28,7 @@ Runs **free** on **Cloudflare Workers** (recommended — instant webhook respons
 | [docs/PROJECT_FA.md](docs/PROJECT_FA.md) | Everyone (فارسی) | Goal, beat and priorities, sources, capabilities, content rules, future roadmap |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Developers & AI agents | Runtimes, data flow, module map, data model, key design decisions |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Developers & AI agents | Setup, tests, bundle build, deploy options, PR + documentation policy |
+| [docs/SOURCES.md](docs/SOURCES.md) | Everyone | Tested Telegram mirrors, official feed alternatives, and rollout cautions |
 
 ## Quick deploy (Cloudflare — recommended)
 
