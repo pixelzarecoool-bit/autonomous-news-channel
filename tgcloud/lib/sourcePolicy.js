@@ -77,8 +77,8 @@ export function selectSourceBatch(sources, { cursor = 0, limit = 3 } = {}) {
   const sorted = [...(Array.isArray(sources) ? sources : [])]
     .map((source) => normalizeSourcePolicy(source))
     .sort((a, b) => b.priority - a.priority || String(a.id).localeCompare(String(b.id)));
+  if (limit === null || limit === Infinity || limit >= sorted.length) return { sources: sorted, nextCursor: 0 };
   if (limit <= 0) return { sources: [], nextCursor: 0 };
-  if (sorted.length <= limit) return { sources: sorted, nextCursor: 0 };
   const primaryCount = limit <= 1 ? 0 : Math.min(2, limit - 1);
   const primary = sorted.slice(0, primaryCount);
   const rotating = sorted.slice(primaryCount);
@@ -108,4 +108,49 @@ export function selectPendingItems(items, sources, { limit = 5 } = {}) {
     counts.set(item.sourceId, count + 1);
   }
   return selected;
+}
+
+export function selectPendingItemsRoundRobin(items, sources, { limit = 5, cursor = 0 } = {}) {
+  const sourceList = [...(Array.isArray(sources) ? sources : [])]
+    .filter((source) => source && source.active !== false)
+    .map((source) => normalizeSourcePolicy(source))
+    .sort((a, b) => b.priority - a.priority || String(a.id).localeCompare(String(b.id)));
+  const sourceMap = new Map(sourceList.map((source) => [source.id, source]));
+  const groups = new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || item.sourceId === undefined || item.sourceId === null) continue;
+    if (item.status && item.status !== 'new') continue;
+    if (!groups.has(item.sourceId)) groups.set(item.sourceId, []);
+    groups.get(item.sourceId).push(item);
+  }
+  const sourceIds = sourceList.map((source) => source.id);
+  for (const sourceId of groups.keys()) {
+    if (!sourceIds.includes(sourceId)) sourceIds.push(sourceId);
+  }
+  for (const group of groups.values()) {
+    group.sort((a, b) => (Boolean(b.urgent) - Boolean(a.urgent)) || (a.id || 0) - (b.id || 0));
+  }
+  const total = sourceIds.length;
+  const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
+  if (total === 0 || safeLimit === 0) return { items: [], nextCursor: 0 };
+  const start = Number.isInteger(cursor) ? Math.abs(cursor) % total : 0;
+  const selected = [];
+  const counts = new Map();
+  let lastSelectedOffset = -1;
+  for (let pass = 0; pass < 2 && selected.length < safeLimit; pass += 1) {
+    for (let offset = 0; offset < total && selected.length < safeLimit; offset += 1) {
+      const sourceId = sourceIds[(start + offset) % total];
+      const group = groups.get(sourceId) || [];
+      const maximum = sourceMap.get(sourceId)?.maxPerScan;
+      const count = counts.get(sourceId) || 0;
+      if (group.length === 0 || (maximum !== null && maximum !== undefined && count >= maximum)) continue;
+      selected.push(group.shift());
+      counts.set(sourceId, count + 1);
+      lastSelectedOffset = offset;
+    }
+  }
+  const nextCursor = selected.length > 0
+    ? (start + lastSelectedOffset + 1) % total
+    : (start + 1) % total;
+  return { items: selected, nextCursor };
 }

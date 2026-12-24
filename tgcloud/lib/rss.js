@@ -100,7 +100,15 @@ export function cleanUrl(url) {
   }
 }
 
-function parseItem(block, isAtom) {
+export function sanitizeTelegramMirrorContent(html) {
+  return String(html || '')
+    .replace(/<div\b[^>]*class=["'][^"']*rsshub-quote[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, ' ')
+    .replace(/<blockquote\b[^>]*>[\s\S]*?<\/blockquote>/gi, ' ')
+    .replace(/<a\b[^>]*>\s*@[A-Za-z0-9_]+\s*<\/a>/gi, ' ')
+    .replace(/\s+@[A-Za-z0-9_]+\s*$/g, '');
+}
+
+function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
   const title = stripHtml(tag(block, 'title'));
   let link = '';
   if (isAtom) {
@@ -110,6 +118,7 @@ function parseItem(block, isAtom) {
     if (!link && block.includes('<link')) link = firstAttr(block, 'link', 'href');
   }
   const rawContent = tag(block, 'content:encoded') || tag(block, 'content') || tag(block, 'description') || tag(block, 'summary');
+  const contentHtml = sanitizeTelegramMirror ? sanitizeTelegramMirrorContent(rawContent) : rawContent;
   const image = extractImage(block, rawContent);
   const videoUrl = extractVideo(block, rawContent);
   const guid = tag(block, 'guid') || tag(block, 'id');
@@ -121,18 +130,18 @@ function parseItem(block, isAtom) {
     published,
     image,
     videoUrl,
-    content: stripHtml(rawContent).slice(0, 3000),
+    content: stripHtml(contentHtml).slice(0, 3000),
   };
 }
 
-export function parseFeed(xml, { limit = 20 } = {}) {
+export function parseFeed(xml, { limit = 20, sanitizeTelegramMirror = false } = {}) {
   if (typeof xml !== 'string' || !xml.trim()) return [];
   const isAtom = /<feed\b/i.test(xml) && /<entry\b/i.test(xml);
   const blockRe = isAtom ? /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi : /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   const items = [];
   let m;
   while ((m = blockRe.exec(xml)) !== null) {
-    items.push(parseItem(m[1], isAtom));
+    items.push(parseItem(m[1], isAtom, sanitizeTelegramMirror));
     if (items.length >= limit) break;
   }
   return items.filter((it) => it.title || it.link);

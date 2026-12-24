@@ -102,8 +102,33 @@ export function createStore(env) {
     return results.map(rowToItem);
   }
 
+  async function listPrioritizedNewItems(sources, limit = 100) {
+    const activeSources = (Array.isArray(sources) ? sources : []).filter((source) => source && source.id !== undefined && source.active !== false);
+    const sourceIds = activeSources.map((source) => String(source.id));
+    const params = [];
+    const sourceClauses = [`json_extract(data, '$.sourceId') = 'forward'`];
+    if (sourceIds.length > 0) {
+      sourceClauses.push(`json_extract(data, '$.sourceId') IN (${sourceIds.map(() => '?').join(',')})`);
+      params.push(...sourceIds);
+    }
+    const perSourceLimit = Math.max(1, Math.floor(Number(limit) || 100));
+    const { results } = await DB.prepare(`
+      WITH ranked AS (
+        SELECT id, data, ROW_NUMBER() OVER (
+          PARTITION BY json_extract(data, '$.sourceId')
+          ORDER BY id ASC
+        ) AS source_position
+        FROM items
+        WHERE json_extract(data, '$.status') = 'new'
+          AND (${sourceClauses.join(' OR ')})
+      )
+      SELECT id, data FROM ranked WHERE source_position <= ?
+    `).bind(...params, perSourceLimit).all();
+    return results.map(rowToItem);
+  }
+
   async function listUnapprovedItems(limit = 200) {
-    const { results } = await DB.prepare("SELECT id, data FROM items WHERE json_extract(data, '$.status') IN ('new', 'draft', 'failed', 'rejected') ORDER BY id DESC LIMIT ?").bind(limit).all();
+    const { results } = await DB.prepare("SELECT id, data FROM items WHERE json_extract(data, '$.status') IN ('new', 'draft', 'failed', 'rejected') ORDER BY id ASC LIMIT ?").bind(limit).all();
     return results.map(rowToItem);
   }
 
@@ -132,7 +157,6 @@ export function createStore(env) {
       .bind(item.guid, JSON.stringify(item))
       .run();
     item.id = result.meta.last_row_id;
-    await updateItem(item);
     return item;
   }
 
@@ -160,5 +184,5 @@ export function createStore(env) {
     await DB.prepare("DELETE FROM settings WHERE key = 'scan_lock' AND json_extract(value, '$.owner') = ?").bind(owner).run();
   }
 
-  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getExpiredKeys, findItemsByKeys, listRecentItems, listNewItems, listUnapprovedItems, listStaleItems, getScanLock, getItemById, createItem, updateItem, deleteItem, acquireScanLock, releaseScanLock };
+  return { getSetting, setSetting, getSources, setSources, listItems, getItemByGuid, getExpiredKeys, findItemsByKeys, listRecentItems, listNewItems, listPrioritizedNewItems, listUnapprovedItems, listStaleItems, getScanLock, getItemById, createItem, updateItem, deleteItem, acquireScanLock, releaseScanLock };
 }

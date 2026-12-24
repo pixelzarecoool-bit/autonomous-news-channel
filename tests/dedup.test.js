@@ -116,6 +116,28 @@ test('findDuplicate uses conservative fuzzy matching without merging distinct st
   assert.equal(findDuplicate(distinct, [existing], { now, windowMs }), null);
 });
 
+test('same-source fuzzy matches do not hide distinct posts', () => {
+  const existing = {
+    id: 1,
+    guid: 'telegram-1',
+    sourceId: 'wfwitness',
+    title: '⚡️🇸🇾 Reports of an explosion in Damascus',
+    content: 'Reports of an explosion in Damascus near a security checkpoint.',
+    url: 'https://t.me/wfwitness/1',
+    createdAt: new Date(now).toISOString(),
+  };
+  const distinct = {
+    guid: 'telegram-2',
+    sourceId: 'wfwitness',
+    title: '⚡️🇸🇾 Additional images of the car in Damascus',
+    content: 'Additional images of the car after the explosion.',
+    url: 'https://t.me/wfwitness/2',
+    createdAt: new Date(now + 1000).toISOString(),
+  };
+  assert.equal(findDuplicate(distinct, [existing], { now, windowMs }), null);
+  assert.equal(findDuplicate(distinct, null, { now, index: createDedupIndex([existing]) }), null);
+});
+
 test('story fuzzy matching expires but canonical URL matching remains permanent', () => {
   const old = {
     id: 1,
