@@ -212,11 +212,11 @@ test('urgent Telegram reports become high-priority one-line auto-published posts
     assert.equal(result, 'done');
     assert.equal(item.status, 'published');
     assert.equal(item.importance, 'high');
-    assert.ok(item.post.startsWith('🚨 <b>گزارش مردمی:</b>'));
+    assert.ok(item.post.startsWith('🚨 <b>فوری:</b>'));
     assert.ok(!item.post.includes('\n'));
     const message = sent.find((entry) => entry.method === 'sendMessage');
     assert.ok(message);
-    assert.ok(message.params.text.includes('گزارش مردمی'));
+    assert.ok(message.params.text.includes('فوری'));
     assert.ok(!message.params.text.includes('\n\n@IranLineNews'));
   } finally {
     globalThis.fetch = originalFetch;
@@ -224,12 +224,12 @@ test('urgent Telegram reports become high-priority one-line auto-published posts
 });
 
 test('multi-paragraph Telegram items lose stale urgent state and use the standard post format', async () => {
-  const sources = [{ id: 'vahidonline', active: true, urgentReports: true, reviewMode: 'important_only', priority: 90 }];
+  const sources = [{ id: 'wfwitness', active: true, urgentReports: true, reviewMode: 'auto_important', priority: 100, telegramMirror: true }];
   const settings = new Map([['admin_ids', []], ['auto_publish', false]]);
   const item = {
     id: 1,
-    sourceId: 'vahidonline',
-    sourceName: 'VahidOnline',
+    sourceId: 'wfwitness',
+    sourceName: 'wfwitness',
     title: 'Original title',
     content: 'Paragraph one about an attack.\n\nParagraph two with more detail.',
     contentLineCount: 3,

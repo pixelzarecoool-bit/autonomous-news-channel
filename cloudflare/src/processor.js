@@ -1,12 +1,12 @@
 import { parseFeed, itemGuid, cleanUrl } from '../../tgcloud/lib/rss.js';
 import { generatePost } from '../../tgcloud/lib/llm.js';
-import { approvalKeyboard, normalizeUrgentPost } from '../../tgcloud/lib/format.js';
+import { approvalKeyboard, normalizeUrgentPost, normalizeShortPost, normalizeSecondaryPost, postStyleForItem } from '../../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../../tgcloud/lib/text.js';
 import { explainError } from '../../tgcloud/lib/errors.js';
-import { DEFAULTS } from '../../tgcloud/lib/config.js';
+import { DEFAULTS, PROVIDER_PRIORITY } from '../../tgcloud/lib/config.js';
 import { isStaleItem } from '../../tgcloud/lib/items.js';
 import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../../tgcloud/lib/dedup.js';
-import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItemsRoundRobin } from '../../tgcloud/lib/sourcePolicy.js';
+import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItemsRoundRobin, classifyPostStyle, isWfWitnessSource, isSecondarySource, sourcePostStyle } from '../../tgcloud/lib/sourcePolicy.js';
 import { ensureSourceScanStat, finalizeSourceStats } from '../../tgcloud/lib/sourceStats.js';
 import { fetchWithTimeout } from '../../tgcloud/lib/http.js';
 import { publishItem } from './publisher.js';
@@ -20,7 +20,7 @@ function llmProvidersFromEnv(env) {
   geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'gemini' : `gemini-${i + 1}`, provider: 'gemini', apiKey: key.trim(), model: env.GEMINI_MODEL || null }));
   const openRouterKeys = [env.OPENROUTER_API_KEY, ...(env.OPENROUTER_API_KEYS || '').split(',')].filter((k) => k && k.trim());
   openRouterKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'openrouter' : `openrouter-${i + 1}`, provider: 'openrouter', apiKey: key.trim(), model: env.OPENROUTER_MODEL || null }));
-  return providers;
+  return providers.sort((a, b) => (PROVIDER_PRIORITY[a.provider] ?? 99) - (PROVIDER_PRIORITY[b.provider] ?? 99));
 }
 
 async function notifyAdmins(store, tg, text, replyMarkup) {
@@ -106,8 +106,34 @@ export async function processItem(store, tg, env, item, options = {}) {
     await store.updateItem(item);
     return 'discarded';
   }
-  if (triage.urgent) item.urgent = triage.urgent;
-  else if (item.sourceId !== 'forward') delete item.urgent;
+  const postStyle = item.sourceId === 'forward' ? postStyleForItem(item) : classifyPostStyle(item, source);
+  item.postStyle = postStyle;
+  if (item.sourceId === 'forward') {
+    if (item.urgent) item.postStyle = item.urgent.type === 'rumor' ? 'rumor' : 'urgent';
+  } else if (postStyle === 'urgent') {
+    item.urgent = { type: 'report' };
+  } else if (postStyle === 'rumor') {
+    item.urgent = { type: 'rumor' };
+  } else {
+    delete item.urgent;
+  }
+  if (isWfWitnessSource(source) && typeof store.listItems === 'function') {
+    const recentItems = typeof store.listRecentItems === 'function'
+      ? await store.listRecentItems(DEFAULTS.recentDedupLimit)
+      : await store.listItems();
+    const officialItems = recentItems.filter((entry) => {
+      if (entry.sourceId === item.sourceId || ['rejected', 'failed'].includes(entry.status)) return false;
+      const officialSource = sources.find((sourceEntry) => sourceEntry.id === entry.sourceId);
+      return officialSource && isSecondarySource(officialSource);
+    });
+    const duplicateCandidate = item.dedup ? item : { ...item, dedup: dedupMetadata(item) };
+    if (officialItems.length > 0 && findDuplicate(duplicateCandidate, null, { now: Date.now(), index: createDedupIndex(officialItems) })) {
+      item.status = 'rejected';
+      item.error = 'Duplicate of an official secondary source';
+      await store.updateItem(item);
+      return 'discarded';
+    }
+  }
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
@@ -124,13 +150,23 @@ export async function processItem(store, tg, env, item, options = {}) {
         sourceName: source?.name || item.sourceName,
         sourceProfile: source?.profile || item.sourceProfile,
         urgent: item.urgent,
+        postStyle: item.postStyle,
       },
     });
-    item.post = item.urgent ? normalizeUrgentPost(text, item.urgent.type) : normalizePost(text);
+    if (item.postStyle === 'urgent' || item.postStyle === 'rumor') {
+      item.post = normalizeUrgentPost(text, item.postStyle === 'rumor' ? 'rumor' : 'report');
+    } else if (item.postStyle === 'short') {
+      item.post = normalizeShortPost(text);
+    } else if (item.postStyle === 'secondary') {
+      item.post = normalizeSecondaryPost(text);
+    } else {
+      item.post = normalizePost(text);
+    }
     item.importance = item.urgent ? 'high' : importance;
     item.ai = { provider, model, generatedAt: new Date().toISOString() };
     item.error = null;
-    if (!options.scheduled && !item.imageUrl && !item.videoUrl && source?.allowArticleImageLookup !== false) {
+    const hasMedia = item.imageUrl || item.videoUrl || item.images?.length || item.videos?.length || item.media?.length;
+    if (!options.scheduled && !hasMedia && source?.allowArticleImageLookup !== false) {
       await resolveImage(item);
     }
     if (shouldDiscardForPolicy(item, source || {})) {
@@ -208,7 +244,10 @@ async function collectCandidates(sources, { scheduled, stats, currentSourceStats
           url: cleanUrl(feedItem.link),
           content: feedItem.content || '',
           imageUrl: feedItem.image || null,
+          images: feedItem.images || (feedItem.image ? [feedItem.image] : []),
           videoUrl: feedItem.videoUrl || null,
+          videos: feedItem.videos || (feedItem.videoUrl ? [feedItem.videoUrl] : []),
+          media: feedItem.media || [],
           mediaPolicy: source.mediaPolicy || 'auto',
           feedPublishedAt: feedItem.published || null,
           contentLineCount: feedItem.contentLineCount ?? 0,
@@ -216,6 +255,8 @@ async function collectCandidates(sources, { scheduled, stats, currentSourceStats
           retries: 0,
           createdAt: new Date().toISOString(),
         };
+        candidate.sourceKind = sourcePostStyle(source);
+        candidate.postStyle = classifyPostStyle(candidate, source);
         candidate.dedup = dedupMetadata(candidate);
         const triage = triageItem(candidate, source);
         if (triage.urgent) candidate.urgent = triage.urgent;
@@ -301,7 +342,9 @@ async function scanUnlocked(store, tg, env, options = {}) {
   stats.nextCursor = selection.nextCursor;
   const collected = await collectCandidates(selection.sources, { scheduled, stats, currentSourceStats });
   const { index, expiredKeys } = await createDedupContext(store, collected, { scheduled });
-  for (const { candidate, triage } of collected) {
+  const styleRank = (candidate) => candidate.sourceKind === 'secondary' ? 0 : candidate.sourceKind === 'wfwitness' ? 2 : 1;
+  const orderedCollected = [...collected].sort((a, b) => styleRank(a.candidate) - styleRank(b.candidate));
+  for (const { candidate, triage } of orderedCollected) {
     const sourceStat = ensureSourceScanStat(currentSourceStats, candidate.sourceId);
     const permanentKeys = permanentDedupKeys(candidate);
     if (permanentKeys.some((key) => expiredKeys.has(key))) {

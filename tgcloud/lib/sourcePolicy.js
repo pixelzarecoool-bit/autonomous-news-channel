@@ -55,6 +55,37 @@ export function classifyUrgentReport(item, source = {}) {
   return { type: RUMOR_RE.test(text) ? 'rumor' : 'report' };
 }
 
+export function isWfWitnessSource(source) {
+  return source?.id === 'wfwitness' || source?.telegramMirror === true;
+}
+
+export function sourcePostStyle(source) {
+  if (!source || source.id === 'forward') return 'standard';
+  return isWfWitnessSource(source) ? 'wfwitness' : 'secondary';
+}
+
+export function isSecondarySource(source) {
+  return sourcePostStyle(source) === 'secondary';
+}
+
+export function classifyPostStyle(item, source = {}) {
+  const style = sourcePostStyle(source);
+  if (style !== 'wfwitness') return style;
+  const raw = [item?.title, itemText(item)].filter(Boolean).join(' ');
+  const text = compactText(raw);
+  if (/^(?:🚨\s*)?(?:فوری|گزارش مردمی)\s*[:：]/u.test(text)) return 'urgent';
+  if (/^(?:⚠️\s*)?(?:شایعه|غیررسمی)\s*[:：]/u.test(text)) return 'rumor';
+  const urgent = classifyUrgentReport({ ...item, content: raw }, source);
+  if (urgent) return urgent.type === 'rumor' ? 'rumor' : 'urgent';
+  const hasLineCount = Number.isInteger(item?.contentLineCount);
+  const lineCount = hasLineCount
+    ? item.contentLineCount
+    : String(raw || '').split(/\r?\n/).filter((line) => line.trim()).length;
+  const words = text.split(/\s+/).filter(Boolean);
+  if (lineCount <= 1 && words.length <= 14 && !/[.!?؟。]\s+\S/.test(text)) return 'short';
+  return 'standard';
+}
+
 export function triageItem(item, source = {}) {
   const policy = normalizeSourcePolicy(source);
   const urgent = classifyUrgentReport(item, policy);

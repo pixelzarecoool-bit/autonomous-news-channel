@@ -85,6 +85,31 @@ function classifyUrgentReport(item, source = {}) {
   if (!text || text.length > 700 || !URGENT_EVENT_RE.test(text)) return null;
   return { type: RUMOR_RE.test(text) ? "rumor" : "report" };
 }
+function isWfWitnessSource(source) {
+  return source?.id === "wfwitness" || source?.telegramMirror === true;
+}
+function sourcePostStyle(source) {
+  if (!source || source.id === "forward") return "standard";
+  return isWfWitnessSource(source) ? "wfwitness" : "secondary";
+}
+function isSecondarySource(source) {
+  return sourcePostStyle(source) === "secondary";
+}
+function classifyPostStyle(item, source = {}) {
+  const style = sourcePostStyle(source);
+  if (style !== "wfwitness") return style;
+  const raw = [item?.title, itemText(item)].filter(Boolean).join(" ");
+  const text = compactText(raw);
+  if (/^(?:🚨\s*)?(?:فوری|گزارش مردمی)\s*[:：]/u.test(text)) return "urgent";
+  if (/^(?:⚠️\s*)?(?:شایعه|غیررسمی)\s*[:：]/u.test(text)) return "rumor";
+  const urgent = classifyUrgentReport({ ...item, content: raw }, source);
+  if (urgent) return urgent.type === "rumor" ? "rumor" : "urgent";
+  const hasLineCount = Number.isInteger(item?.contentLineCount);
+  const lineCount = hasLineCount ? item.contentLineCount : String(raw || "").split(/\r?\n/).filter((line) => line.trim()).length;
+  const words = text.split(/\s+/).filter(Boolean);
+  if (lineCount <= 1 && words.length <= 14 && !/[.!?؟。]\s+\S/.test(text)) return "short";
+  return "standard";
+}
 function triageItem(item, source = {}) {
   const policy = normalizeSourcePolicy(source);
   const urgent = classifyUrgentReport(item, policy);
@@ -161,6 +186,7 @@ function selectPendingItemsRoundRobin(items, sources, { limit = 5, cursor = 0 } 
 }
 
 // tgcloud/lib/config.js
+var PROVIDER_PRIORITY = { gemini: 0, groq: 1, openrouter: 2, custom: 3 };
 var PROVIDERS = {
   groq: {
     name: "Groq",
@@ -198,21 +224,6 @@ var DEFAULT_SOURCES = [
     allowArticleImageLookup: false
   },
   {
-    id: "vahidonline",
-    type: "rss",
-    url: "https://rss.wudifeixue.com/telegram/channel/VahidOnline",
-    name: "VahidOnline",
-    label: "VahidOnline",
-    profile: "High-volume Telegram tip channel - only important Iran and Middle East stories plus urgent reports",
-    priority: 90,
-    reviewMode: "important_only",
-    urgentReports: true,
-    requireBeatKeywords: true,
-    maxPerScan: 1,
-    telegramMirror: true,
-    allowArticleImageLookup: false
-  },
-  {
     id: "guardian-world",
     type: "rss",
     url: "https://www.theguardian.com/world/rss",
@@ -220,16 +231,6 @@ var DEFAULT_SOURCES = [
     label: "\u06AF\u0627\u0631\u062F\u06CC\u0646",
     profile: "International broadcaster - strong world and conflict coverage",
     priority: 80,
-    reviewMode: "auto_important"
-  },
-  {
-    id: "aljazeera",
-    type: "rss",
-    url: "https://www.aljazeera.com/xml/rss/all.xml",
-    name: "Al Jazeera",
-    label: "\u0627\u0644\u062C\u0632\u06CC\u0631\u0647",
-    profile: "International broadcaster - strong Middle East coverage, high priority",
-    priority: 75,
     reviewMode: "auto_important"
   },
   {
@@ -283,16 +284,6 @@ var DEFAULT_SOURCES = [
     reviewMode: "auto_important"
   },
   {
-    id: "middle-east-eye",
-    type: "rss",
-    url: "https://www.middleeasteye.net/rss",
-    name: "Middle East Eye",
-    label: "\u0645\u06CC\u062F\u0644 \u0627\u06CC\u0633\u062A \u0622\u06CC",
-    profile: "Middle East focused analysis - high priority",
-    priority: 55,
-    reviewMode: "auto_important"
-  },
-  {
     id: "irna",
     type: "rss",
     url: "https://www.irna.ir/rss",
@@ -319,10 +310,18 @@ function findDefaultSource(url) {
   const normalized = String(url || "").replace(/\/+$/, "");
   return DEFAULT_SOURCES.find((source) => source.url.replace(/\/+$/, "") === normalized) || null;
 }
-var SOURCE_PRESET_VERSION = 2;
-var RETIRED_SOURCE_IDS = /* @__PURE__ */ new Set(["isna", "hamshahri", "tabnak", "zoomit"]);
+var SOURCE_PRESET_VERSION = 3;
+var RETIRED_SOURCE_IDS = /* @__PURE__ */ new Set(["isna", "hamshahri", "tabnak", "zoomit", "vahidonline", "aljazeera", "middle-east-eye"]);
+var RETIRED_SOURCE_URLS = /* @__PURE__ */ new Set([
+  "https://rss.wudifeixue.com/telegram/channel/vahidonline",
+  "https://www.aljazeera.com/xml/rss/all.xml",
+  "https://www.middleeasteye.net/rss"
+]);
 function sourceUrlKey(url) {
   return String(url || "").replace(/\/+$/, "").toLowerCase();
+}
+function isRetiredSourceUrl(url) {
+  return RETIRED_SOURCE_URLS.has(sourceUrlKey(url));
 }
 function canonicalize(value) {
   if (Array.isArray(value)) return value.map(canonicalize);
@@ -349,7 +348,7 @@ function reconcileSources(stored) {
   const seenIds = /* @__PURE__ */ new Set();
   const seenUrls = /* @__PURE__ */ new Set();
   for (const source of stored) {
-    if (RETIRED_SOURCE_IDS.has(source.id)) continue;
+    if (RETIRED_SOURCE_IDS.has(source.id) || isRetiredSourceUrl(source.url)) continue;
     const urlKey = sourceUrlKey(source.url);
     if (seenIds.has(source.id) || urlKey && seenUrls.has(urlKey)) continue;
     seenIds.add(source.id);
@@ -653,47 +652,57 @@ function firstAttr(block, tagName, attrName) {
   const re = new RegExp(`<${tagName}\\b[^>]*>`, "gi");
   const tags = block.match(re) || [];
   for (const t of tags) {
-    const m = t.match(new RegExp(`\\b${attrName}="([^"]*)"`, "i"));
+    const doubleQuoted = t.match(new RegExp(`\\b${attrName}\\s*=\\s*"([^"]*)"`, "i"));
+    const singleQuoted = t.match(new RegExp(`\\b${attrName}\\s*=\\s*'([^']*)'`, "i"));
+    const m = doubleQuoted || singleQuoted;
     if (m) return decodeEntities(m[1]);
   }
   return "";
 }
-function extractImage(block, rawContent) {
-  const candidates = [];
-  const imgMatch = rawContent.match(/<img[^>]+src=["']([^"']+)["']/i);
-  if (imgMatch) candidates.push(imgMatch[1]);
-  const mediaMatch = block.match(/<media:(?:thumbnail|content)\b[^>]*?\burl=["']([^"']+)["']/i);
-  if (mediaMatch) candidates.push(mediaMatch[1]);
-  const encMatch = block.match(/<enclosure\b[^>]*>/i);
-  if (encMatch) {
-    const urlMatch = encMatch[0].match(/url=["']([^"']+)["']/i);
-    const typeMatch = encMatch[0].match(/type=["']([^"']*)["']/i);
-    if (urlMatch && (typeMatch ? /image/i.test(typeMatch[1]) : /\.(jpe?g|png|webp|gif)/i.test(urlMatch[1]))) {
-      candidates.push(urlMatch[1]);
+function mediaKind(url, type = "") {
+  return /video/i.test(type) || /\.(mp4|webm|mov|m4v)(?:$|\?)/i.test(url) ? "video" : "photo";
+}
+function extractMedia(block, rawContent) {
+  const media = [];
+  const images = [];
+  const videos = [];
+  const seen = /* @__PURE__ */ new Set();
+  const add = (url, type = "") => {
+    const value = decodeEntities(String(url || "").trim());
+    if (!/^https?:\/\//i.test(value)) return;
+    const kind = mediaKind(value, type);
+    const key = `${kind}:${value}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    media.push({ type: kind, url: value });
+    if (kind === "video") videos.push(value);
+    else images.push(value);
+  };
+  const attribute = (tagText, name) => {
+    const tagName = tagText.match(/^<([^ >]+)/)?.[1] || "";
+    return firstAttr(tagText, tagName, name);
+  };
+  for (const scope of [rawContent, block]) {
+    const value = String(scope || "");
+    for (const tagText of value.match(/<img\b[^>]*>/gi) || []) add(attribute(tagText, "src"));
+    for (const tagText of value.match(/<media:(?:content|thumbnail)\b[^>]*>/gi) || []) {
+      add(attribute(tagText, "url"), attribute(tagText, "type") || (/thumbnail/i.test(tagText) ? "image" : ""));
+    }
+    for (const tagText of value.match(/<enclosure\b[^>]*>/gi) || []) {
+      add(attribute(tagText, "url"), attribute(tagText, "type"));
+    }
+    for (const tagText of value.match(/<video\b[^>]*>/gi) || []) add(attribute(tagText, "src"), "video");
+    for (const tagText of value.match(/<source\b[^>]*>/gi) || []) {
+      const type = attribute(tagText, "type");
+      const src = attribute(tagText, "src");
+      if (/video/i.test(type) || /\.(mp4|webm|mov|m4v)(?:$|\?)/i.test(src)) add(src, "video");
+    }
+    for (const tagText of value.match(/<a\b[^>]*>/gi) || []) {
+      const href = attribute(tagText, "href");
+      if (/\.(jpe?g|png|webp|gif|mp4|webm|mov|m4v)(?:$|\?)/i.test(href)) add(href);
     }
   }
-  return candidates.length > 0 ? decodeEntities(candidates[0]) : "";
-}
-function extractVideo(block, rawContent) {
-  const candidates = [];
-  const videoTag = rawContent.match(/<video\b[^>]*>/i)?.[0];
-  if (videoTag) {
-    const src = firstAttr(videoTag, "video", "src");
-    if (src) candidates.push(src);
-  }
-  const mediaTag = block.match(/<media:content\b[^>]*>/i)?.[0];
-  if (mediaTag) {
-    const url = firstAttr(mediaTag, "media:content", "url");
-    const type = firstAttr(mediaTag, "media:content", "type");
-    if (url && (type && /video/i.test(type) || /\.mp4(?:$|\?)/i.test(url))) candidates.push(url);
-  }
-  const enclosureTag = block.match(/<enclosure\b[^>]*>/i)?.[0];
-  if (enclosureTag) {
-    const url = firstAttr(enclosureTag, "enclosure", "url");
-    const type = firstAttr(enclosureTag, "enclosure", "type");
-    if (url && (type && /video/i.test(type) || /\.mp4(?:$|\?)/i.test(url))) candidates.push(url);
-  }
-  return candidates.length > 0 ? decodeEntities(candidates[0]) : null;
+  return { media, images, videos };
 }
 var TRACKING_PARAM_RE = /^(utm_|at_medium|at_campaign|at_source|fbclid|gclid)/i;
 function cleanUrl(url) {
@@ -724,8 +733,9 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
   const contentHtml = sanitizeTelegramMirror ? sanitizeTelegramMirrorContent(rawContent) : rawContent;
   const contentWithLines = stripHtmlLines(contentHtml);
   const contentLineCount = contentWithLines ? contentWithLines.split("\n").filter((line) => line.trim()).length : 0;
-  const image = extractImage(block, rawContent);
-  const videoUrl = extractVideo(block, rawContent);
+  const { media, images, videos } = extractMedia(block, rawContent);
+  const image = images[0] || "";
+  const videoUrl = videos[0] || null;
   const guid = tag(block, "guid") || tag(block, "id");
   const published = tag(block, "pubDate") || tag(block, "published") || tag(block, "updated") || tag(block, "date");
   return {
@@ -734,7 +744,10 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
     guid,
     published,
     image,
+    images,
     videoUrl,
+    videos,
+    media,
     content: stripHtml(contentHtml).slice(0, 3e3),
     contentLineCount
   };
@@ -800,7 +813,9 @@ function directionSafe(text) {
 }
 function sanitizeHtml(text) {
   if (typeof text !== "string" || text.length === 0) return text;
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/&lt;b&gt;/g, "<b>").replace(/&lt;\/b&gt;/g, "</b>");
+  const escaped = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const withOpeningTags = escaped.replace(/&lt;(b|i|u|s|blockquote|code|pre)&gt;/gi, "<$1>");
+  return withOpeningTags.replace(new RegExp("&lt;/(b|i|u|s|blockquote|code|pre)&gt;", "gi"), "</$1>");
 }
 function normalizePost(text) {
   if (typeof text !== "string" || text.length === 0) return text;
@@ -815,11 +830,11 @@ function normalizePost(text) {
 var SYSTEM_PROMPT = `You are a professional Persian (Farsi) news editor for "Iran Line", a Telegram channel focused on Iran, the Middle East, the United States, Israel and major world conflicts \u2014 especially war, security, politics and economy news related to Iran's regional role or global stability.
 
 Format rules:
-- Write in natural, fluent, friendly Persian.
-- Start with 1 to 3 relevant emojis or flags that match the news (for example \u{1F6A8} for breaking news, \u{1F1FA}\u{1F1F8}\u{1F4A5}\u{1F1EE}\u{1F1F7} for a US-Iran conflict). Place them INLINE at the very beginning of the headline line, followed by a space \u2014 never on a separate line. Never use more than 3 emojis.
-- First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only (no markdown **, no other HTML tags). Rewrite the headline in a friendly, attention-triggering Telegram style \u2014 do NOT copy the original feed title.
-- Post structure: first the emoji + bold headline, then one empty line, then ONE really brief friendly paragraph (1-2 short sentences) explaining the feed/news in the same informal, attention-triggering Telegram style. Do not return headline-only posts. Never add analysis, opinions or extra sections.
-- Plain paragraphs or short lines, no bullet lists, no links, no source name, no channel signature in your answer.
+- Write in natural, fluent Persian.
+- Start with 1 to 3 relevant emojis that match the news. Do not use national flags unless the story is specifically about that country. Never use more than 3 emojis.
+- First line: a catchy but accurate headline in bold using HTML tags <b>...</b> only.
+- Post structure: first the emoji + bold headline, then one empty line, then ONE really brief Persian paragraph (1-2 short sentences) explaining the feed/news.
+- Plain paragraphs or short lines, no bullet lists, no links, no source name, no hashtags and no channel signature in your answer. Do not return headline-only posts.
 
 Importance rules:
 - "high" for news directly about Iran, the Middle East, the USA, Israel, or major world/regional conflicts including Ukraine and Russia \u2014 especially war, security, politics and economy tied to regional or global impact.
@@ -829,6 +844,16 @@ Return ONLY in this exact format, nothing else:
 IMPORTANCE: high|low
 POST:
 <the post text>`;
+var WFWITNESS_SHORT_SYSTEM_PROMPT = `You are a Persian breaking-news editor for "Iran Line".
+The source is a short Telegram-style witness post. Return ONLY:
+IMPORTANCE: high|low
+POST:
+<one single-line Persian headline>
+
+Rules:
+- Keep the complete post to ONE line, without a paragraph or bullets.
+- Use exactly one relevant emoji at the beginning, never a flag unless the story is about that country.
+- Preserve uncertainty. Do not invent details, add links, source names, hashtags or a channel signature.`;
 var URGENT_SYSTEM_PROMPT = `You are a Persian breaking-news editor for "Iran Line".
 Return ONLY in this exact format:
 IMPORTANCE: high
@@ -837,9 +862,35 @@ POST:
 
 Rules:
 - Treat short user-reported explosion, attack, missile, drone, city or island incident posts as urgent, even when they do not contain the word \u06AF\u0632\u0627\u0631\u0634.
-- Keep the post to ONE line, similar to the original Telegram post. Do not add a headline paragraph, analysis, bullets, links, source name or channel signature.
-- If the original is uncertain or says \u0634\u0627\u06CC\u0639\u0647/\u062D\u0627\u06A9\u06CC \u0627\u0632/\u0628\u0647 \u0646\u0642\u0644 \u0627\u0632, preserve that uncertainty with a \u0634\u0627\u06CC\u0639\u0647 or \u06AF\u0632\u0627\u0631\u0634 prefix. Otherwise use a \u06AF\u0632\u0627\u0631\u0634 \u0645\u0631\u062F\u0645\u06CC prefix.
-- Translate and rewrite naturally into Persian without inventing details.`;
+- Keep the post to ONE line, similar to the original Telegram post. Do not add a headline paragraph, analysis, bullets, links, source name, hashtags or a channel signature.
+- If the original is uncertain or says \u0634\u0627\u06CC\u0639\u0647/\u062D\u0627\u06A9\u06CC \u0627\u0632/\u0628\u0647 \u0646\u0642\u0644 \u0627\u0632, preserve that uncertainty with a \u063A\u06CC\u0631\u0631\u0633\u0645\u06CC prefix. Otherwise use a \u0641\u0648\u0631\u06CC prefix.
+- Use exactly one emoji at the beginning: \u{1F6A8} for \u0641\u0648\u0631\u06CC and \u26A0\uFE0F for \u063A\u06CC\u0631\u0631\u0633\u0645\u06CC. Translate and rewrite naturally into Persian without inventing details.`;
+var SECONDARY_SYSTEM_PROMPT = `You are a Persian editor for "Iran Line" covering established secondary news outlets such as BBC, Axios, Guardian, Euronews or NYT.
+Write in the editorial perspective of the named source, not as an anonymous witness report.
+Return ONLY in this exact format:
+IMPORTANCE: high|low
+POST:
+<the post text>
+
+Format rules:
+- Write natural Persian with a clear attribution to the source outlet's reporting and viewpoint.
+- First line: a bold HTML headline using <b>...</b>.
+- Then provide 2 to 4 short bullet points, each beginning with \u2022, explaining the main facts and context from that outlet.
+- Use at most 2 relevant emojis at the beginning of the headline; never use irrelevant flags.
+- Do not add links, hashtags, a source line or a channel signature. The application adds the source attribution separately.`;
+function postStyleForItem(item = {}) {
+  if (item.postStyle) return item.postStyle;
+  if (item.urgent) return item.urgent.type === "rumor" ? "rumor" : "urgent";
+  if (item.sourceId && item.sourceId !== "forward") return item.sourceId === "wfwitness" ? "standard" : "secondary";
+  return "standard";
+}
+function systemPromptForItem(item = {}) {
+  const style = postStyleForItem(item);
+  if (style === "urgent" || style === "rumor") return URGENT_SYSTEM_PROMPT;
+  if (style === "short") return WFWITNESS_SHORT_SYSTEM_PROMPT;
+  if (style === "secondary") return SECONDARY_SYSTEM_PROMPT;
+  return SYSTEM_PROMPT;
+}
 function buildPrompt(item) {
   const source = item.sourceName ? `Source: ${item.sourceName}
 ` : "";
@@ -849,25 +900,108 @@ function buildPrompt(item) {
 ` : "";
   const urgent = item.urgent ? `Urgent report type: ${item.urgent.type}
 ` : "";
-  return `${source}${profile}${link}${urgent}Headline: ${item.title}
+  const style = `Post style: ${postStyleForItem(item)}
+`;
+  return `${source}${profile}${link}${urgent}${style}Headline: ${item.title}
 
 Content:
 ${item.content || "(no content provided)"}`;
 }
+function cleanInlineDecorations(value) {
+  return String(value || "").replace(/<\/?b>/gi, "").replace(/^[\s\p{Extended_Pictographic}\p{Regional_Indicator}\uFE0F\u200D]+/u, "").replace(/^(?:فوری|غیررسمی|گزارش مردمی|شایعه|گزارش)\s*[:：]?\s*/u, "").replace(/[\p{Extended_Pictographic}\p{Regional_Indicator}\uFE0F\u200D]/gu, "").replace(/\s+/g, " ").trim();
+}
 function normalizeUrgentPost(text, type = "report") {
   const oneLine = String(text || "").replace(/\s*\r?\n+\s*/g, " ").replace(/\s+/g, " ").trim();
   if (!oneLine) return oneLine;
-  if (/^(?:🚨\s*)?(?:<b>)?\s*(?:شایعه|گزارش)/.test(oneLine)) return oneLine;
-  const prefix = type === "rumor" ? "\u{1F6A8} <b>\u0634\u0627\u06CC\u0639\u0647:</b>" : "\u{1F6A8} <b>\u06AF\u0632\u0627\u0631\u0634 \u0645\u0631\u062F\u0645\u06CC:</b>";
-  return `${prefix} ${oneLine}`;
+  const content = cleanInlineDecorations(oneLine);
+  if (!content) return oneLine;
+  const prefix = type === "rumor" ? "\u26A0\uFE0F <b>\u063A\u06CC\u0631\u0631\u0633\u0645\u06CC:</b>" : "\u{1F6A8} <b>\u0641\u0648\u0631\u06CC:</b>";
+  return `${prefix} ${content}`;
 }
-function buildPostText({ post, title, sourceLabel, channelUsername, includeSource = true, signatureBlankLine = true }) {
-  const body = sanitizeHtml(normalizePost(post || title || ""));
-  const sourceLine = includeSource && sourceLabel ? `
+function normalizeShortPost(text) {
+  const oneLine = String(text || "").replace(/\s*\r?\n+\s*/g, " ").replace(/\s+/g, " ").trim();
+  if (!oneLine) return oneLine;
+  const content = cleanInlineDecorations(oneLine);
+  return content ? `\u{1F4F0} <b>${content}</b>` : oneLine;
+}
+function normalizeSecondaryPost(text) {
+  const cleaned = String(text || "").trim();
+  if (!cleaned) return cleaned;
+  const lines = cleaned.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return cleaned;
+  const first = lines[0];
+  const headline2 = /<b>[\s\S]*<\/b>/i.test(first) ? first : `<b>${first}</b>`;
+  const rest = lines.slice(1).map((line) => line.replace(/^[-*]\s+/, "\u2022 "));
+  if (rest.length === 0) return headline2;
+  if (rest.every((line) => /^•/.test(line))) return [headline2, "", ...rest].join("\n");
+  const body = rest.join(" ").trim();
+  const sentences = body.match(/[^.!?؟]+[.!?؟]?/g) || [body];
+  const bullets = sentences.map((sentence) => sentence.trim()).filter(Boolean).map((sentence) => `\u2022 ${sentence}`);
+  return `${headline2}
 
-\u0645\u0646\u0628\u0639: ${sourceLabel}` : "";
-  const text = directionSafe(`${body}${sourceLine}`);
-  const signature = channelUsername ? `${signatureBlankLine ? "\n\n" : "\n"}${channelUsername}` : "";
+${bullets.join("\n")}`;
+}
+function stripPostMetadata(text) {
+  return String(text || "").replace(/<blockquote>\s*<i>\s*منبع\s*:[\s\S]*?<\/i>\s*<\/blockquote>/gi, "").split(/\r?\n/).filter((line) => !/^\s*منبع\s*:/u.test(line) && !/^\s*@IranLineNews\s*$/i.test(line)).join("\n").replace(/#[\p{L}\p{N}_]+/gu, "").replace(/[ \t]+/g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+var HASHTAG_RULES = [
+  { tag: "#\u0627\u06CC\u0631\u0627\u0646", re: /ایران|ایرانی|تهران|ایران/i },
+  { tag: "#\u062E\u0627\u0648\u0631\u0645\u06CC\u0627\u0646\u0647", re: /خاورمیانه|اسرائیل|غزه|لبنان|سوریه|عراق|فلسطین/i },
+  { tag: "#\u062C\u0647\u0627\u0646", re: /جهان|آمریکا|اوکراین|روسیه|بریتانیا|فرانسه|اروپا/i },
+  { tag: "#\u0627\u0645\u0646\u06CC\u062A", re: /انفجار|حمله|موشک|پهپاد|جنگ|امنیت|تسلیحات/i },
+  { tag: "#\u0627\u0642\u062A\u0635\u0627\u062F", re: /اقتصاد|نفت|دلار|بازار|تورم|تحریم/i },
+  { tag: "#\u0633\u06CC\u0627\u0633\u062A", re: /سیاست|دولت|مذاکره|انتخابات|وزیر|پارلمان/i }
+];
+function hashtagsForPost(text, postStyle = "standard") {
+  const tags = [];
+  if (postStyle === "urgent") tags.push("#\u0641\u0648\u0631\u06CC");
+  if (postStyle === "rumor") tags.push("#\u063A\u06CC\u0631\u0631\u0633\u0645\u06CC");
+  const plain = String(text || "").replace(/<[^>]+>/g, " ");
+  for (const rule of HASHTAG_RULES) {
+    if (!tags.includes(rule.tag) && rule.re.test(plain)) tags.push(rule.tag);
+  }
+  if (tags.length === 0) tags.push(postStyle === "secondary" ? "#\u062C\u0647\u0627\u0646" : "#\u062E\u0628\u0631");
+  if (tags.length === 1 && postStyle !== "urgent" && postStyle !== "rumor") {
+    tags.push(postStyle === "secondary" ? "#\u062E\u0628\u0631" : "#\u062C\u0647\u0627\u0646");
+  }
+  return [...new Set(tags)].slice(0, 3);
+}
+function buildPostText({
+  post,
+  title,
+  sourceLabel,
+  channelUsername,
+  includeSource = true,
+  signatureBlankLine = true,
+  postStyle = "standard",
+  signaturePrefix = "",
+  hashtags = false
+}) {
+  const raw = postStyle === "standard" && !post ? title || "" : post || title || "";
+  const withoutMetadata = ["standard", "urgent", "rumor", "short", "secondary"].includes(postStyle) ? stripPostMetadata(raw) : raw;
+  let body;
+  if (postStyle === "urgent" || postStyle === "rumor") {
+    body = normalizeUrgentPost(withoutMetadata, postStyle === "rumor" ? "rumor" : "report");
+  } else if (postStyle === "short") {
+    body = normalizeShortPost(withoutMetadata);
+  } else if (postStyle === "secondary") {
+    body = normalizeSecondaryPost(withoutMetadata);
+  } else {
+    body = normalizePost(withoutMetadata);
+  }
+  body = sanitizeHtml(body);
+  const forceSource = postStyle === "secondary";
+  const sourceLine = sourceLabel && (includeSource || forceSource) ? postStyle === "secondary" ? `
+
+<blockquote><i>\u0645\u0646\u0628\u0639: ${sanitizeHtml(sourceLabel)}</i></blockquote>` : `
+
+\u0645\u0646\u0628\u0639: ${sanitizeHtml(sourceLabel)}` : "";
+  const tagList = hashtags === false ? [] : Array.isArray(hashtags) ? hashtags.filter((tag2) => typeof tag2 === "string" && /^#[\p{L}\p{N}_]+$/u.test(tag2)).slice(0, 6) : hashtagsForPost(body, postStyle);
+  const tagLine = tagList.length > 0 ? `
+
+${tagList.join(" ")}` : "";
+  const text = directionSafe(`${body}${sourceLine}${tagLine}`);
+  const signature = channelUsername ? `${signatureBlankLine ? "\n\n" : "\n"}${signaturePrefix}${channelUsername}` : "";
   return `${text}${signature}`;
 }
 function approvalKeyboard(itemId) {
@@ -898,6 +1032,53 @@ function adminMenuKeyboard() {
       ]
     ]
   };
+}
+
+// tgcloud/lib/media.js
+function normalizeType(type) {
+  return type === "video" ? "video" : "photo";
+}
+function mediaCandidates(item = {}) {
+  const data = item.raw && typeof item.raw === "object" ? { ...item.raw, ...item } : item;
+  const candidates = [];
+  const seen = /* @__PURE__ */ new Set();
+  const add = (type, value, fileId = false) => {
+    const kind = normalizeType(type);
+    const key = fileId ? `${kind}:file:${value}` : `${kind}:url:${value}`;
+    if (!value || seen.has(key)) return;
+    if (!fileId && !/^https?:\/\//i.test(String(value))) return;
+    seen.add(key);
+    candidates.push(fileId ? { type: kind, fileId: String(value) } : { type: kind, url: String(value) });
+  };
+  for (const entry of Array.isArray(data.media) ? data.media : []) {
+    if (typeof entry === "string") add("photo", entry);
+    else if (entry && typeof entry === "object") {
+      if (entry.fileId) add(entry.type, entry.fileId, true);
+      else add(entry.type, entry.url || entry.media);
+    }
+  }
+  for (const url of Array.isArray(data.images) ? data.images : []) add("photo", url);
+  for (const url of Array.isArray(data.videos) ? data.videos : []) add("video", url);
+  add("photo", data.imageUrl || data.image);
+  add("video", data.videoUrl || data.video);
+  add("photo", data.photoFileId, true);
+  add("video", data.videoFileId, true);
+  return candidates;
+}
+function mediaSummary(item = {}) {
+  const candidates = mediaCandidates(item);
+  if (item.publishedMedia === "text") return "text";
+  if (item.publishedMedia === "media" || item.publishedMedia === "media_group") {
+    return `${item.publishedMedia === "media_group" ? "media group" : "media"} \xD7${item.publishedMediaCount || candidates.length}`;
+  }
+  if (["video", "photo"].includes(item.publishedMedia)) return item.publishedMedia;
+  if (candidates.length === 0) return item.publishedMedia || "text";
+  const photos = candidates.filter((candidate) => candidate.type === "photo").length;
+  const videos = candidates.length - photos;
+  const parts = [];
+  if (photos) parts.push(`photo \xD7${photos}`);
+  if (videos) parts.push(`video \xD7${videos}`);
+  return parts.join(" + ");
 }
 
 // cloudflare/src/publisher.js
@@ -952,55 +1133,103 @@ async function sendMediaUrl(env, method, chatId, url, caption, field) {
   if (!data.ok) throw new Error(`${method}: ${data.description}`);
   return data.result;
 }
+async function sendMediaGroup(env, chatId, candidates, caption) {
+  const media = candidates.slice(0, 10).map((candidate, index) => ({
+    type: candidate.type,
+    media: candidate.fileId || candidate.url,
+    ...index === 0 ? { caption: caption.slice(0, 1e3), parse_mode: "HTML" } : {}
+  }));
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMediaGroup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: String(chatId), media })
+  }, TELEGRAM_TIMEOUT_MS);
+  const data = await res.json();
+  if (!data.ok) throw new Error(`sendMediaGroup: ${data.description}`);
+  return data.result;
+}
+async function sendCandidate(env, chatId, candidate, caption) {
+  if (candidate.type === "video") {
+    if (candidate.url) {
+      try {
+        return await sendMediaUrl(env, "sendVideo", chatId, candidate.url, caption, "video");
+      } catch (e) {
+        console.warn("video URL publish failed, trying download", { error: e.message });
+      }
+    }
+    const bytes2 = candidate.fileId ? await telegramFileBytes(env, candidate.fileId) : await fetchBytes(candidate.url);
+    return sendVideo(env, chatId, bytes2, caption);
+  }
+  if (candidate.url) {
+    try {
+      return await sendMediaUrl(env, "sendPhoto", chatId, candidate.url, caption, "photo");
+    } catch (e) {
+      console.warn("photo URL publish failed, trying download", { error: e.message });
+    }
+  }
+  const bytes = candidate.fileId ? await telegramFileBytes(env, candidate.fileId) : await fetchBytes(candidate.url);
+  return sendPhoto(env, chatId, bytes, caption);
+}
 async function publishItem(env, tg, channelId, item, channelUsername, includeSource = true) {
+  const postStyle = postStyleForItem(item);
   const text = buildPostText({
     post: item.post,
     title: item.title,
     sourceLabel: item.sourceLabel || item.sourceName,
     channelUsername,
     includeSource,
-    signatureBlankLine: !item.urgent
+    signatureBlankLine: !["urgent", "rumor", "short"].includes(postStyle),
+    postStyle,
+    signaturePrefix: "\u{1F4E1} ",
+    hashtags: null
   });
   const mediaAllowed = !["text_only", "none"].includes(item.mediaPolicy);
-  if (mediaAllowed && (item.videoFileId || item.videoUrl)) {
-    if (item.videoUrl) {
-      try {
-        const result = await sendMediaUrl(env, "sendVideo", channelId, item.videoUrl, text, "video");
-        item.publishedMedia = "video";
-        return result;
-      } catch (e) {
-        console.warn("video URL publish failed, trying download", { error: e.message });
-      }
-    }
+  const candidates = mediaAllowed ? mediaCandidates(item) : [];
+  if (candidates.length === 1) {
+    const candidate = candidates[0];
     try {
-      const bytes = item.videoFileId ? await telegramFileBytes(env, item.videoFileId) : await fetchBytes(item.videoUrl);
-      const result = await sendVideo(env, channelId, bytes, text);
-      item.publishedMedia = "video";
+      const result = await sendCandidate(env, channelId, candidate, text);
+      item.publishedMedia = candidate.type;
+      item.publishedMediaCount = 1;
       return result;
     } catch (e) {
-      console.warn("video publish failed, falling back to other media", { error: e.message });
+      console.warn("media publish failed, falling back to text only", { error: e.message });
     }
   }
-  if (mediaAllowed && (item.photoFileId || item.imageUrl)) {
-    if (item.imageUrl) {
+  if (candidates.length > 1) {
+    let groupSent = 0;
+    let lastResult;
+    try {
+      for (let offset = 0; offset < candidates.length; offset += 10) {
+        const chunk = candidates.slice(offset, offset + 10);
+        lastResult = await sendMediaGroup(env, channelId, chunk, groupSent === 0 ? text : "");
+        groupSent += chunk.length;
+      }
+      item.publishedMedia = "media_group";
+      item.publishedMediaCount = groupSent;
+      return lastResult;
+    } catch (e) {
+      console.warn("media group publish failed, trying sequential media", { error: e.message });
+    }
+    let sent = groupSent;
+    let captionPending = groupSent === 0;
+    for (let index = groupSent; index < candidates.length; index += 1) {
       try {
-        const result = await sendMediaUrl(env, "sendPhoto", channelId, item.imageUrl, text, "photo");
-        item.publishedMedia = "photo";
-        return result;
+        await sendCandidate(env, channelId, candidates[index], captionPending ? text : "");
+        captionPending = false;
+        sent += 1;
       } catch (e) {
-        console.warn("photo URL publish failed, trying download", { error: e.message });
+        console.warn("sequential media publish failed", { error: e.message });
       }
     }
-    try {
-      const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
-      const result = await sendPhoto(env, channelId, bytes, text);
-      item.publishedMedia = "photo";
-      return result;
-    } catch (e) {
-      console.warn("photo publish failed, falling back to text only", { error: e.message });
+    if (sent > 0) {
+      item.publishedMedia = "media";
+      item.publishedMediaCount = sent;
+      return { message_id: null };
     }
   }
   item.publishedMedia = "text";
+  item.publishedMediaCount = 0;
   return tg("sendMessage", { chat_id: channelId, text });
 }
 
@@ -1038,6 +1267,9 @@ async function callProvider({ fetchFn, provider, item }) {
   const url = provider.baseUrl || def.url;
   if (!url) throw new Error(`Provider "${provider.provider}" requires a baseUrl`);
   const model = provider.model || def.defaultModel;
+  const style = postStyleForItem(item);
+  const maxTokens = style === "secondary" ? 900 : style === "short" ? 192 : style === "urgent" || style === "rumor" ? 256 : 512;
+  const temperature = style === "secondary" ? 0.5 : style === "short" || style === "urgent" || style === "rumor" ? 0.35 : 0.65;
   const res = await fetchFn(url, {
     method: "POST",
     headers: {
@@ -1047,11 +1279,11 @@ async function callProvider({ fetchFn, provider, item }) {
     body: JSON.stringify({
       model,
       messages: [
-        { role: "system", content: item.urgent ? URGENT_SYSTEM_PROMPT : SYSTEM_PROMPT },
+        { role: "system", content: systemPromptForItem(item) },
         { role: "user", content: buildPrompt(item) }
       ],
-      temperature: item.urgent ? 0.4 : 0.7,
-      max_tokens: item.urgent ? 256 : 512
+      temperature,
+      max_tokens: maxTokens
     })
   });
   if (!res.ok) {
@@ -1074,8 +1306,9 @@ async function generatePost({ fetchFn, providers, item, sleepFn = defaultSleep }
   }
   const errors = [];
   let rateLimited = false;
-  for (let index = 0; index < providers.length; index += 1) {
-    const provider = providers[index];
+  const orderedProviders = providers.map((provider, index) => ({ provider, index })).sort((a, b) => (PROVIDER_PRIORITY[a.provider.provider] ?? 99) - (PROVIDER_PRIORITY[b.provider.provider] ?? 99) || a.index - b.index).map(({ provider }) => provider);
+  for (let index = 0; index < orderedProviders.length; index += 1) {
+    const provider = orderedProviders[index];
     try {
       return await callProvider({ fetchFn, provider, item });
     } catch (e) {
@@ -1393,7 +1626,7 @@ function llmProvidersFromEnv(env) {
   geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? "gemini" : `gemini-${i + 1}`, provider: "gemini", apiKey: key.trim(), model: env.GEMINI_MODEL || null }));
   const openRouterKeys = [env.OPENROUTER_API_KEY, ...(env.OPENROUTER_API_KEYS || "").split(",")].filter((k) => k && k.trim());
   openRouterKeys.forEach((key, i) => providers.push({ id: i === 0 ? "openrouter" : `openrouter-${i + 1}`, provider: "openrouter", apiKey: key.trim(), model: env.OPENROUTER_MODEL || null }));
-  return providers;
+  return providers.sort((a, b) => (PROVIDER_PRIORITY[a.provider] ?? 99) - (PROVIDER_PRIORITY[b.provider] ?? 99));
 }
 async function notifyAdmins(store, tg, text, replyMarkup) {
   const adminIds = await store.getSetting("admin_ids", []);
@@ -1471,8 +1704,32 @@ async function processItem(store, tg, env, item, options = {}) {
     await store.updateItem(item);
     return "discarded";
   }
-  if (triage.urgent) item.urgent = triage.urgent;
-  else if (item.sourceId !== "forward") delete item.urgent;
+  const postStyle = item.sourceId === "forward" ? postStyleForItem(item) : classifyPostStyle(item, source);
+  item.postStyle = postStyle;
+  if (item.sourceId === "forward") {
+    if (item.urgent) item.postStyle = item.urgent.type === "rumor" ? "rumor" : "urgent";
+  } else if (postStyle === "urgent") {
+    item.urgent = { type: "report" };
+  } else if (postStyle === "rumor") {
+    item.urgent = { type: "rumor" };
+  } else {
+    delete item.urgent;
+  }
+  if (isWfWitnessSource(source) && typeof store.listItems === "function") {
+    const recentItems = typeof store.listRecentItems === "function" ? await store.listRecentItems(DEFAULTS.recentDedupLimit) : await store.listItems();
+    const officialItems = recentItems.filter((entry) => {
+      if (entry.sourceId === item.sourceId || ["rejected", "failed"].includes(entry.status)) return false;
+      const officialSource = sources.find((sourceEntry) => sourceEntry.id === entry.sourceId);
+      return officialSource && isSecondarySource(officialSource);
+    });
+    const duplicateCandidate = item.dedup ? item : { ...item, dedup: dedupMetadata(item) };
+    if (officialItems.length > 0 && findDuplicate(duplicateCandidate, null, { now: Date.now(), index: createDedupIndex(officialItems) })) {
+      item.status = "rejected";
+      item.error = "Duplicate of an official secondary source";
+      await store.updateItem(item);
+      return "discarded";
+    }
+  }
   const providers = llmProvidersFromEnv(env);
   if (providers.length === 0) {
     console.log("no LLM keys configured, leaving item new", { itemId: item.id });
@@ -1488,14 +1745,24 @@ async function processItem(store, tg, env, item, options = {}) {
         url: item.url,
         sourceName: source?.name || item.sourceName,
         sourceProfile: source?.profile || item.sourceProfile,
-        urgent: item.urgent
+        urgent: item.urgent,
+        postStyle: item.postStyle
       }
     });
-    item.post = item.urgent ? normalizeUrgentPost(text, item.urgent.type) : normalizePost(text);
+    if (item.postStyle === "urgent" || item.postStyle === "rumor") {
+      item.post = normalizeUrgentPost(text, item.postStyle === "rumor" ? "rumor" : "report");
+    } else if (item.postStyle === "short") {
+      item.post = normalizeShortPost(text);
+    } else if (item.postStyle === "secondary") {
+      item.post = normalizeSecondaryPost(text);
+    } else {
+      item.post = normalizePost(text);
+    }
     item.importance = item.urgent ? "high" : importance;
     item.ai = { provider, model, generatedAt: (/* @__PURE__ */ new Date()).toISOString() };
     item.error = null;
-    if (!options.scheduled && !item.imageUrl && !item.videoUrl && source?.allowArticleImageLookup !== false) {
+    const hasMedia = item.imageUrl || item.videoUrl || item.images?.length || item.videos?.length || item.media?.length;
+    if (!options.scheduled && !hasMedia && source?.allowArticleImageLookup !== false) {
       await resolveImage(item);
     }
     if (shouldDiscardForPolicy(item, source || {})) {
@@ -1569,7 +1836,10 @@ async function collectCandidates(sources, { scheduled, stats, currentSourceStats
           url: cleanUrl(feedItem.link),
           content: feedItem.content || "",
           imageUrl: feedItem.image || null,
+          images: feedItem.images || (feedItem.image ? [feedItem.image] : []),
           videoUrl: feedItem.videoUrl || null,
+          videos: feedItem.videos || (feedItem.videoUrl ? [feedItem.videoUrl] : []),
+          media: feedItem.media || [],
           mediaPolicy: source.mediaPolicy || "auto",
           feedPublishedAt: feedItem.published || null,
           contentLineCount: feedItem.contentLineCount ?? 0,
@@ -1577,6 +1847,8 @@ async function collectCandidates(sources, { scheduled, stats, currentSourceStats
           retries: 0,
           createdAt: (/* @__PURE__ */ new Date()).toISOString()
         };
+        candidate.sourceKind = sourcePostStyle(source);
+        candidate.postStyle = classifyPostStyle(candidate, source);
         candidate.dedup = dedupMetadata(candidate);
         const triage = triageItem(candidate, source);
         if (triage.urgent) candidate.urgent = triage.urgent;
@@ -1660,7 +1932,9 @@ async function scanUnlocked(store, tg, env, options = {}) {
   stats.nextCursor = selection.nextCursor;
   const collected = await collectCandidates(selection.sources, { scheduled, stats, currentSourceStats });
   const { index, expiredKeys } = await createDedupContext(store, collected, { scheduled });
-  for (const { candidate, triage } of collected) {
+  const styleRank = (candidate) => candidate.sourceKind === "secondary" ? 0 : candidate.sourceKind === "wfwitness" ? 2 : 1;
+  const orderedCollected = [...collected].sort((a, b) => styleRank(a.candidate) - styleRank(b.candidate));
+  for (const { candidate, triage } of orderedCollected) {
     const sourceStat = ensureSourceScanStat(currentSourceStats, candidate.sourceId);
     const permanentKeys = permanentDedupKeys(candidate);
     if (permanentKeys.some((key) => expiredKeys.has(key))) {
@@ -1872,7 +2146,8 @@ async function runMarketReport(store, tg, env) {
     sourceLabel: null,
     channelUsername,
     includeSource: false,
-    signatureBlankLine: true
+    signatureBlankLine: true,
+    postStyle: "market"
   });
   await tg("sendMessage", { chat_id: channelId, text });
   return { published: true, channelId, assets: entries.map((e) => e.label), warnings };
@@ -1909,10 +2184,7 @@ function sourceText(item) {
   return cleanName === cleanId ? cleanId : `${cleanName} (${cleanId})`;
 }
 function mediaLabel(item) {
-  if (["video", "photo", "text"].includes(item.publishedMedia)) return item.publishedMedia;
-  if (item.videoFileId || item.raw?.videoFileId) return "video";
-  if (item.photoFileId || item.imageUrl || item.raw?.photoFileId || item.raw?.imageUrl) return "photo";
-  return "none";
+  return mediaSummary(item);
 }
 function tehranTime2(value) {
   const parsed = Date.parse(value || "");
@@ -2007,6 +2279,9 @@ Use the buttons below or these admin commands:
 /queue \u2014 review drafts
 /status \u2014 bot status
 
+News styles: wfwitness standard/short/\u0641\u0648\u0631\u06CC/\u063A\u06CC\u0631\u0631\u0633\u0645\u06CC; secondary outlets use bullets + mandatory source attribution.
+AI priority: Gemini \u2192 Groq \u2192 OpenRouter. Available photos/videos are published as media groups.
+
 API keys are set only via platform secrets, never in chat.`;
 var MENU_COMMANDS = {
   scan: "/scan",
@@ -2075,6 +2350,7 @@ Last error: ${String(last.errors[0]).slice(0, 180)}` : "";
     return reply(tg, message.chat.id, `\u{1F4CA} Iran Line Control Room
 
 Destination: ${channelId ?? "\u274C not set"} | Auto-publish: ${autoPublish ? "\u2705 on" : "\u23F8 off"}
+AI priority: Gemini \u2192 Groq \u2192 OpenRouter
 Sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
 Top priority: ${topSources || "none"}
 New: ${count("new")} | Drafts: ${count("draft")} | Published: ${count("published")}
@@ -2165,11 +2441,12 @@ Usage: /setusername @username or /setusername off`);
 Usage: /source <on|off>`);
         }
         await store.setSetting("show_source", mode === "on");
-        return reply(tg, message.chat.id, mode === "on" ? "\u2705 Source label will be shown in posts." : "\u23F8 Source label hidden in posts.");
+        return reply(tg, message.chat.id, mode === "on" ? "\u2705 Source label will be shown in posts. Secondary outlets always keep their source attribution." : "\u23F8 Source label hidden in posts. Secondary outlets always keep their source attribution.");
       }
       case "/addsource": {
         const url = args[0];
         if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, "Usage: /addsource <rss_url> [name]");
+        if (isRetiredSourceUrl(url)) return reply(tg, message.chat.id, "This source is retired by the current editorial policy and cannot be re-added.");
         const sources = await store.getSources();
         const preset = findDefaultSource(url);
         const existing = sources.find((source2) => source2.url === url || preset && source2.id === preset.id);
@@ -2203,7 +2480,7 @@ Priority: ${source.priority || 50} | ${REVIEW_MODE_LABELS[source.reviewMode] || 
         const sources = await store.getSources();
         if (sources.length === 0) return reply(tg, message.chat.id, "No sources added yet.");
         const lines = sources.map((source, index) => {
-          const role = source.telegramMirror ? "Telegram primary" : (source.priority || 50) >= 55 ? "International core" : (source.priority || 50) <= 20 ? "Iranian review" : "Source";
+          const role = sourcePostStyle(source) === "wfwitness" ? "Telegram primary" : (source.priority || 50) >= 55 ? "Secondary official" : (source.priority || 50) <= 20 ? "Iranian review" : "Secondary source";
           const mode = REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || "Auto important";
           return `${index + 1}. ${source.active !== false ? "\u2705" : "\u26D4"} ${source.name} \u2014 P${source.priority || 50}
    ${role} | ${mode} | ${source.mediaPolicy || "auto"} media
@@ -2266,7 +2543,7 @@ Assets: ${result.assets.join(", ")}${warnings}`);
         if (drafts.length === 0) return reply(tg, message.chat.id, "\u{1F4ED} Draft queue is empty.");
         for (const item of drafts) {
           const badge = item.urgent ? "\u{1F6A8} URGENT" : item.importance === "high" ? "\u{1F525} HIGH" : "\u{1F4DD} REVIEW";
-          const media = item.videoFileId || item.videoUrl ? "video" : item.photoFileId || item.imageUrl ? "photo" : "text";
+          const media = mediaSummary(item);
           await reply(tg, message.chat.id, `\u{1F4F0} Draft #${item.id} ${badge}
 Source: ${item.sourceLabel || item.sourceName || item.sourceId} | Importance: ${item.importance || "unknown"} | Media: ${media}
 

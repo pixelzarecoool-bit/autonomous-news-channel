@@ -99,7 +99,7 @@ test('urgent prompt and formatter enforce a single-line Persian report', () => {
   assert.ok(URGENT_SYSTEM_PROMPT.includes('IMPORTANCE: high'));
   const prompt = buildPrompt({ title: 'انفجار', content: 'گزارش مردم', urgent: { type: 'report' } });
   assert.ok(prompt.includes('Urgent report type: report'));
-  assert.equal(normalizeUrgentPost('انفجار در شهر\nمردم در محل هستند'), '🚨 <b>گزارش مردمی:</b> انفجار در شهر مردم در محل هستند');
+  assert.equal(normalizeUrgentPost('انفجار در شهر\nمردم در محل هستند'), '🚨 <b>فوری:</b> انفجار در شهر مردم در محل هستند');
 });
 
 test('admin menu exposes quick actions through callback commands', () => {

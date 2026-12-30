@@ -5,6 +5,7 @@ import { getSources, getSetting, setSetting } from '../lib/settings.js';
 import { parseFeed, itemGuid, cleanUrl } from '../lib/rss.js';
 import { DEFAULTS } from '../lib/config.js';
 import { dedupMetadata, findDuplicate, permanentDedupKeys } from '../lib/dedup.js';
+import { classifyPostStyle, sourcePostStyle } from '../lib/sourcePolicy.js';
 
 export default async function (input, ctx) {
   const sources = await getSources();
@@ -43,8 +44,17 @@ export default async function (input, ctx) {
           status: 'new',
           raw: {
             sourceName: source.name,
+            sourceLabel: source.label || source.name,
+            sourceProfile: source.profile || null,
             published: feedItem.published || null,
             imageUrl: feedItem.image || null,
+            images: feedItem.images || (feedItem.image ? [feedItem.image] : []),
+            videoUrl: feedItem.videoUrl || null,
+            videos: feedItem.videos || (feedItem.videoUrl ? [feedItem.videoUrl] : []),
+            media: feedItem.media || [],
+            contentLineCount: feedItem.contentLineCount ?? 0,
+            postStyle: classifyPostStyle({ title: feedItem.title, content: feedItem.content, contentLineCount: feedItem.contentLineCount }, source),
+            sourceKind: sourcePostStyle(source),
             feedPublishedAt: feedItem.published || null,
           },
         };

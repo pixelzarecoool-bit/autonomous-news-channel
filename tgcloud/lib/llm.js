@@ -1,5 +1,5 @@
-import { PROVIDERS, DEFAULTS } from './config.js';
-import { buildPrompt, SYSTEM_PROMPT, URGENT_SYSTEM_PROMPT } from './format.js';
+import { PROVIDERS, PROVIDER_PRIORITY, DEFAULTS } from './config.js';
+import { buildPrompt, postStyleForItem, systemPromptForItem } from './format.js';
 
 function parseAssistantContent(raw, providerName) {
   const content = String(raw || '').trim();
@@ -37,6 +37,9 @@ async function callProvider({ fetchFn, provider, item }) {
   const url = provider.baseUrl || def.url;
   if (!url) throw new Error(`Provider "${provider.provider}" requires a baseUrl`);
   const model = provider.model || def.defaultModel;
+  const style = postStyleForItem(item);
+  const maxTokens = style === 'secondary' ? 900 : style === 'short' ? 192 : style === 'urgent' || style === 'rumor' ? 256 : 512;
+  const temperature = style === 'secondary' ? 0.5 : style === 'short' || style === 'urgent' || style === 'rumor' ? 0.35 : 0.65;
   const res = await fetchFn(url, {
     method: 'POST',
     headers: {
@@ -46,11 +49,11 @@ async function callProvider({ fetchFn, provider, item }) {
     body: JSON.stringify({
       model,
       messages: [
-        { role: 'system', content: item.urgent ? URGENT_SYSTEM_PROMPT : SYSTEM_PROMPT },
+        { role: 'system', content: systemPromptForItem(item) },
         { role: 'user', content: buildPrompt(item) },
       ],
-      temperature: item.urgent ? 0.4 : 0.7,
-      max_tokens: item.urgent ? 256 : 512,
+      temperature,
+      max_tokens: maxTokens,
     }),
   });
   if (!res.ok) {
@@ -75,8 +78,12 @@ export async function generatePost({ fetchFn, providers, item, sleepFn = default
   }
   const errors = [];
   let rateLimited = false;
-  for (let index = 0; index < providers.length; index += 1) {
-    const provider = providers[index];
+  const orderedProviders = providers
+    .map((provider, index) => ({ provider, index }))
+    .sort((a, b) => (PROVIDER_PRIORITY[a.provider.provider] ?? 99) - (PROVIDER_PRIORITY[b.provider.provider] ?? 99) || a.index - b.index)
+    .map(({ provider }) => provider);
+  for (let index = 0; index < orderedProviders.length; index += 1) {
+    const provider = orderedProviders[index];
     try {
       return await callProvider({ fetchFn, provider, item });
     } catch (e) {

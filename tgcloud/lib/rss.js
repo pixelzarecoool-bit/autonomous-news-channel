@@ -58,49 +58,59 @@ function firstAttr(block, tagName, attrName) {
   const re = new RegExp(`<${tagName}\\b[^>]*>`, 'gi');
   const tags = block.match(re) || [];
   for (const t of tags) {
-    const m = t.match(new RegExp(`\\b${attrName}="([^"]*)"`, 'i'));
+    const doubleQuoted = t.match(new RegExp(`\\b${attrName}\\s*=\\s*"([^"]*)"`, 'i'));
+    const singleQuoted = t.match(new RegExp(`\\b${attrName}\\s*=\\s*'([^']*)'`, 'i'));
+    const m = doubleQuoted || singleQuoted;
     if (m) return decodeEntities(m[1]);
   }
   return '';
 }
 
-function extractImage(block, rawContent) {
-  const candidates = [];
-  const imgMatch = rawContent.match(/<img[^>]+src=["']([^"']+)["']/i);
-  if (imgMatch) candidates.push(imgMatch[1]);
-  const mediaMatch = block.match(/<media:(?:thumbnail|content)\b[^>]*?\burl=["']([^"']+)["']/i);
-  if (mediaMatch) candidates.push(mediaMatch[1]);
-  const encMatch = block.match(/<enclosure\b[^>]*>/i);
-  if (encMatch) {
-    const urlMatch = encMatch[0].match(/url=["']([^"']+)["']/i);
-    const typeMatch = encMatch[0].match(/type=["']([^"']*)["']/i);
-    if (urlMatch && (typeMatch ? /image/i.test(typeMatch[1]) : /\.(jpe?g|png|webp|gif)/i.test(urlMatch[1]))) {
-      candidates.push(urlMatch[1]);
-    }
-  }
-  return candidates.length > 0 ? decodeEntities(candidates[0]) : '';
+function mediaKind(url, type = '') {
+  return /video/i.test(type) || /\.(mp4|webm|mov|m4v)(?:$|\?)/i.test(url) ? 'video' : 'photo';
 }
 
-function extractVideo(block, rawContent) {
-  const candidates = [];
-  const videoTag = rawContent.match(/<video\b[^>]*>/i)?.[0];
-  if (videoTag) {
-    const src = firstAttr(videoTag, 'video', 'src');
-    if (src) candidates.push(src);
+function extractMedia(block, rawContent) {
+  const media = [];
+  const images = [];
+  const videos = [];
+  const seen = new Set();
+  const add = (url, type = '') => {
+    const value = decodeEntities(String(url || '').trim());
+    if (!/^https?:\/\//i.test(value)) return;
+    const kind = mediaKind(value, type);
+    const key = `${kind}:${value}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    media.push({ type: kind, url: value });
+    if (kind === 'video') videos.push(value);
+    else images.push(value);
+  };
+  const attribute = (tagText, name) => {
+    const tagName = tagText.match(/^<([^ >]+)/)?.[1] || '';
+    return firstAttr(tagText, tagName, name);
+  };
+  for (const scope of [rawContent, block]) {
+    const value = String(scope || '');
+    for (const tagText of value.match(/<img\b[^>]*>/gi) || []) add(attribute(tagText, 'src'));
+    for (const tagText of value.match(/<media:(?:content|thumbnail)\b[^>]*>/gi) || []) {
+      add(attribute(tagText, 'url'), attribute(tagText, 'type') || (/thumbnail/i.test(tagText) ? 'image' : ''));
+    }
+    for (const tagText of value.match(/<enclosure\b[^>]*>/gi) || []) {
+      add(attribute(tagText, 'url'), attribute(tagText, 'type'));
+    }
+    for (const tagText of value.match(/<video\b[^>]*>/gi) || []) add(attribute(tagText, 'src'), 'video');
+    for (const tagText of value.match(/<source\b[^>]*>/gi) || []) {
+      const type = attribute(tagText, 'type');
+      const src = attribute(tagText, 'src');
+      if (/video/i.test(type) || /\.(mp4|webm|mov|m4v)(?:$|\?)/i.test(src)) add(src, 'video');
+    }
+    for (const tagText of value.match(/<a\b[^>]*>/gi) || []) {
+      const href = attribute(tagText, 'href');
+      if (/\.(jpe?g|png|webp|gif|mp4|webm|mov|m4v)(?:$|\?)/i.test(href)) add(href);
+    }
   }
-  const mediaTag = block.match(/<media:content\b[^>]*>/i)?.[0];
-  if (mediaTag) {
-    const url = firstAttr(mediaTag, 'media:content', 'url');
-    const type = firstAttr(mediaTag, 'media:content', 'type');
-    if (url && ((type && /video/i.test(type)) || /\.mp4(?:$|\?)/i.test(url))) candidates.push(url);
-  }
-  const enclosureTag = block.match(/<enclosure\b[^>]*>/i)?.[0];
-  if (enclosureTag) {
-    const url = firstAttr(enclosureTag, 'enclosure', 'url');
-    const type = firstAttr(enclosureTag, 'enclosure', 'type');
-    if (url && ((type && /video/i.test(type)) || /\.mp4(?:$|\?)/i.test(url))) candidates.push(url);
-  }
-  return candidates.length > 0 ? decodeEntities(candidates[0]) : null;
+  return { media, images, videos };
 }
 
 const TRACKING_PARAM_RE = /^(utm_|at_medium|at_campaign|at_source|fbclid|gclid)/i;
@@ -140,8 +150,9 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
   const contentHtml = sanitizeTelegramMirror ? sanitizeTelegramMirrorContent(rawContent) : rawContent;
   const contentWithLines = stripHtmlLines(contentHtml);
   const contentLineCount = contentWithLines ? contentWithLines.split('\n').filter((line) => line.trim()).length : 0;
-  const image = extractImage(block, rawContent);
-  const videoUrl = extractVideo(block, rawContent);
+  const { media, images, videos } = extractMedia(block, rawContent);
+  const image = images[0] || '';
+  const videoUrl = videos[0] || null;
   const guid = tag(block, 'guid') || tag(block, 'id');
   const published = tag(block, 'pubDate') || tag(block, 'published') || tag(block, 'updated') || tag(block, 'date');
   return {
@@ -150,7 +161,10 @@ function parseItem(block, isAtom, sanitizeTelegramMirror = false) {
     guid,
     published,
     image,
+    images,
     videoUrl,
+    videos,
+    media,
     content: stripHtml(contentHtml).slice(0, 3000),
     contentLineCount,
   };
