@@ -17,12 +17,12 @@ export function directionSafe(text) {
 
 export function sanitizeHtml(text) {
   if (typeof text !== 'string' || text.length === 0) return text;
-  return text
+  const escaped = text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/&lt;b&gt;/g, '<b>')
-    .replace(/&lt;\/b&gt;/g, '</b>');
+    .replace(/>/g, '&gt;');
+  const withOpeningTags = escaped.replace(/&lt;(b|i|u|s|blockquote|code|pre)&gt;/gi, '<$1>');
+  return withOpeningTags.replace(new RegExp('&lt;/(b|i|u|s|blockquote|code|pre)&gt;', 'gi'), '</$1>');
 }
 
 export function normalizePost(text) {

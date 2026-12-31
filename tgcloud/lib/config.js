@@ -1,5 +1,7 @@
 import { normalizeSourcePolicy, SOURCE_POLICY_DEFAULTS } from './sourcePolicy.js';
 
+export const PROVIDER_PRIORITY = { gemini: 0, groq: 1, openrouter: 2, custom: 3 };
+
 export const PROVIDERS = {
   groq: {
     name: 'Groq',
@@ -38,21 +40,6 @@ export const DEFAULT_SOURCES = [
     allowArticleImageLookup: false,
   },
   {
-    id: 'vahidonline',
-    type: 'rss',
-    url: 'https://rss.wudifeixue.com/telegram/channel/VahidOnline',
-    name: 'VahidOnline',
-    label: 'VahidOnline',
-    profile: 'High-volume Telegram tip channel - only important Iran and Middle East stories plus urgent reports',
-    priority: 90,
-    reviewMode: 'important_only',
-    urgentReports: true,
-    requireBeatKeywords: true,
-    maxPerScan: 1,
-    telegramMirror: true,
-    allowArticleImageLookup: false,
-  },
-  {
     id: 'guardian-world',
     type: 'rss',
     url: 'https://www.theguardian.com/world/rss',
@@ -60,16 +47,6 @@ export const DEFAULT_SOURCES = [
     label: 'گاردین',
     profile: 'International broadcaster - strong world and conflict coverage',
     priority: 80,
-    reviewMode: 'auto_important',
-  },
-  {
-    id: 'aljazeera',
-    type: 'rss',
-    url: 'https://www.aljazeera.com/xml/rss/all.xml',
-    name: 'Al Jazeera',
-    label: 'الجزیره',
-    profile: 'International broadcaster - strong Middle East coverage, high priority',
-    priority: 75,
     reviewMode: 'auto_important',
   },
   {
@@ -123,16 +100,6 @@ export const DEFAULT_SOURCES = [
     reviewMode: 'auto_important',
   },
   {
-    id: 'middle-east-eye',
-    type: 'rss',
-    url: 'https://www.middleeasteye.net/rss',
-    name: 'Middle East Eye',
-    label: 'میدل ایست آی',
-    profile: 'Middle East focused analysis - high priority',
-    priority: 55,
-    reviewMode: 'auto_important',
-  },
-  {
     id: 'irna',
     type: 'rss',
     url: 'https://www.irna.ir/rss',
@@ -163,11 +130,20 @@ export function findDefaultSource(url) {
   return DEFAULT_SOURCES.find((source) => source.url.replace(/\/+$/, '') === normalized) || null;
 }
 
-export const SOURCE_PRESET_VERSION = 2;
-const RETIRED_SOURCE_IDS = new Set(['isna', 'hamshahri', 'tabnak', 'zoomit']);
+export const SOURCE_PRESET_VERSION = 3;
+const RETIRED_SOURCE_IDS = new Set(['isna', 'hamshahri', 'tabnak', 'zoomit', 'vahidonline', 'aljazeera', 'middle-east-eye']);
+const RETIRED_SOURCE_URLS = new Set([
+  'https://rss.wudifeixue.com/telegram/channel/vahidonline',
+  'https://www.aljazeera.com/xml/rss/all.xml',
+  'https://www.middleeasteye.net/rss',
+]);
 
 function sourceUrlKey(url) {
   return String(url || '').replace(/\/+$/, '').toLowerCase();
+}
+
+export function isRetiredSourceUrl(url) {
+  return RETIRED_SOURCE_URLS.has(sourceUrlKey(url));
 }
 
 function canonicalize(value) {
@@ -197,7 +173,7 @@ export function reconcileSources(stored) {
   const seenIds = new Set();
   const seenUrls = new Set();
   for (const source of stored) {
-    if (RETIRED_SOURCE_IDS.has(source.id)) continue;
+    if (RETIRED_SOURCE_IDS.has(source.id) || isRetiredSourceUrl(source.url)) continue;
     const urlKey = sourceUrlKey(source.url);
     if (seenIds.has(source.id) || (urlKey && seenUrls.has(urlKey))) continue;
     seenIds.add(source.id);

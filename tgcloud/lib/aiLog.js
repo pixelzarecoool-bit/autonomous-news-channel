@@ -1,3 +1,5 @@
+import { mediaSummary } from './media.js';
+
 const STATUS_EMOJI = {
   published: '✅',
   draft: '📝',
@@ -40,10 +42,7 @@ function sourceText(item) {
 }
 
 function mediaLabel(item) {
-  if (['video', 'photo', 'text'].includes(item.publishedMedia)) return item.publishedMedia;
-  if (item.videoFileId || item.raw?.videoFileId) return 'video';
-  if (item.photoFileId || item.imageUrl || item.raw?.photoFileId || item.raw?.imageUrl) return 'photo';
-  return 'none';
+  return mediaSummary(item);
 }
 
 function tehranTime(value) {

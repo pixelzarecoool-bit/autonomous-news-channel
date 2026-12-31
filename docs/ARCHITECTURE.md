@@ -34,13 +34,14 @@ worker.scheduled → processor.scan({ scheduled: true })
   0. acquire a short-lived scan lock; bounded stale/inactive cleanup with GUID/URL tombstones
   1. select every active RSS source for the 5-minute cron; fetch feeds concurrently with bounded per-feed items (1 for standard feeds, 3 for Telegram mirrors)
   2. batch exact GUID/URL lookups in D1; load only a bounded recent-item window for fuzzy dedup
-  3. apply source triage and urgent-report detection before creating items
+  3. apply source triage and classify wfwitness posts as standard, short, urgent, or rumor before creating items
   4. take up to 3 pending items using priority-aware round-robin across active sources, with a one-second gap between model calls → processItem:
-       only genuinely one-line original incident reports use the urgent Persian prompt and گزارش/شایعه formatting; multi-paragraph Telegram posts use the standard headline + brief-paragraph format
-       regular posts use the LLM router + model fallback
+       use the style-specific Persian prompt and deterministic formatter; official feeds use the secondary bullet template
+       reject mirror copies already covered by official sources
+       regular posts use the Gemini-first LLM router + model fallback
        store ai.provider, ai.model, ai.generatedAt for the admin AI log
        scheduled runs skip article-image lookup and per-draft admin notifications
-       source policy + autopublish + channel set → publishItem (video → photo → text fallback)
+       source policy + autopublish + channel set → publishItem (media groups → sequential media → text fallback)
        otherwise → status=draft for review
   5. store last_scan stats, the cumulative per-source fetch ledger, and the pending round-robin cursor in settings
 ```
@@ -78,7 +79,8 @@ tgcloud/lib/                  Pure shared modules — no runtime SDK imports, un
   rss.js                      RSS/Atom parser, image/video extraction, cleanUrl, itemGuid, hashText
   dedup.js                    canonical URLs, Persian fingerprints, indexed/story dedup, tombstones
   format.js                   standard + urgent prompts, post formatting, approval/control-room keyboards
-  llm.js                      LLM router: fallback across providers + 404 model auto-discovery
+  llm.js                      LLM router: Gemini-first fallback + 404 model auto-discovery
+  media.js                    Ordered media candidates and admin-safe media summaries
   text.js                     directionSafe, sanitizeHtml, normalizePost
   items.js                    stale-item age/status checks for queue cleanup
   aiLog.js                    AI provider/model aggregation and admin log formatting
@@ -91,7 +93,7 @@ cloudflare/src/               Cloudflare Worker runtime (primary)
   telegram.js                 Bot API client with timeouts and HTML parse mode
   processor.js                batched scan + source policy + processItem + optional og:image resolution
   handlers.js                 Control Room commands, callbacks, status/source/queue views (admin-only)
-  publisher.js                channel publishing (video → photo → text, no source links)
+  publisher.js                channel publishing (media groups → sequential media → text, style-aware attribution)
   channel.js                  channel setup + username resolution (getChat)
 
 actions/bot.js                GitHub Actions runtime (scan | poll | publish CLI)
@@ -105,7 +107,7 @@ tgcloud/handlers, tasks, schema.js, endpoints   Telegram Serverless edition
 
 **Cloudflare (D1)** — `cloudflare/schema.sql`:
 - `settings(key TEXT PRIMARY KEY, value TEXT)` — JSON values: `admin_ids`, `channel_id`, `channel_username`, `sources`, `source_preset_version`, `auto_publish`, `last_scan` (including `sourceStats`), `scan_source_cursor`, `market_oil_last` (Brent snapshot for daily change), `scan_lock` (short lease), and `expired:<guid|url-fingerprint>` tombstones used to prevent deleted stories from being ingested again. The versioned source migration updates non-empty legacy lists once and never repopulates an intentionally empty list.
-- `items(id INTEGER PK, guid TEXT UNIQUE, data TEXT)` — `data` is the full item JSON (source, title, url, content, post, status, retries, imageUrl, videoUrl, mediaPolicy, photoFileId, videoFileId, urgent, importance, `dedup` fingerprints, `feedPublishedAt`, `ai` provider/model/generatedAt metadata, …). Status flow: `new → draft|published|rejected|failed`; scans delete unapproved items older than three days while retaining published items and permanent GUID/URL tombstones.
+- `items(id INTEGER PK, guid TEXT UNIQUE, data TEXT)` — `data` is the full item JSON (source, title, url, content, post, status, retries, `postStyle`, ordered `media`/`images`/`videos`, imageUrl, videoUrl, mediaPolicy, photoFileId, videoFileId, urgent, importance, `dedup` fingerprints, `feedPublishedAt`, `ai` provider/model/generatedAt metadata, …). Status flow: `new → draft|published|rejected|failed`; scans delete unapproved items older than three days while retaining published items and permanent GUID/URL tombstones.
 
 **GitHub Actions** — the same shape serialized into `state/state.json`.
 
@@ -117,25 +119,25 @@ Telegram's Bot API cannot read arbitrary public channels' history. Three ingesti
 
 1. **Manual forwarding (available now)**: any post forwarded to the bot becomes an item (`sourceId: forward`) and goes through the same AI rewrite → draft → approve → publish pipeline. Text, captions, **photos and videos** are supported (`photoFileId`/`videoFileId` are re-uploaded on publish). Forwarding from your own channel sets the destination only when it is unset or already set; forwards from **other** channels always become drafts — use `/setchannel` to change the destination.
 2. **Cooperative channels (planned)**: if a channel owner adds the bot as a member, the bot receives their new posts in real time via `channel_post` webhook updates and can ingest them automatically — a permanent feed without polling. This also enables the planned agentic follow-ups, which need channel history.
-3. **RSS mirrors (available now)**: third-party services that expose public channels as RSS can be added with `/addsource`. Reliability varies by provider. Tested mirror and official-feed results are recorded in [SOURCES.md](SOURCES.md). `wfwitness` is a high-priority auto-important source and `VahidOnline` is important-only with a per-scan cap; unknown custom mirrors start draft-only. Original Telegram URLs remain the primary cross-mirror dedup key, and a first-scan backlog baseline is recommended when adding a new mirror.
+3. **RSS mirrors (available now)**: third-party services that expose public channels as RSS can be added with `/addsource`. Reliability varies by provider. Tested mirror and official-feed results are recorded in [SOURCES.md](SOURCES.md). `wfwitness` is the primary high-priority auto-important source; VahidOnline, Al Jazeera, and Middle East Eye are retired by preset version 3; unknown custom mirrors start draft-only. Original Telegram URLs remain the primary cross-mirror dedup key, and a first-scan backlog baseline is recommended when adding a new mirror.
 
 Cron scans only cover RSS sources; Telegram posts arrive via forwarding or (planned) `channel_post` webhooks.
 
 ## Key design decisions
 
-- **HTML formatting, not markdown**: Telegram doesn't render `**`. The AI emits only `<b>` for the headline; `sanitizeHtml` escapes all other `& < >` and restores only `<b>`; every send uses `parse_mode: HTML`. Standard posts use a headline, blank line, one brief friendly paragraph, and a blank line before the channel signature. Urgent reports use a dedicated prompt and remain one line with a `گزارش مردمی` or `شایعه` prefix.
-- **No source links in posts**: sources appear only as minimal `منبع: <label>` text (toggleable with `/source on|off`); tracking params are stripped by `cleanUrl`; canonical URLs and story fingerprints are used internally for dedup and image lookup only.
+- **HTML formatting, not markdown**: Telegram doesn't render `**`. The AI emits editorial HTML and `sanitizeHtml` restores only `<b>`, `<i>`, `<u>`, `<s>`, `<blockquote>`, `<code>`, and `<pre>` while escaping other tags; every send uses `parse_mode: HTML`. Standard wfwitness posts use a headline, blank line, one brief paragraph, and a blank line before the signature. Short posts use one headline with 📰; urgent/rumor posts use `🚨 <b>فوری:</b>` or `⚠️ <b>غیررسمی:</b>`; secondary posts use a bold headline and bullet points.
+- **No source links in posts**: sources appear only as `منبع: <label>` text (toggleable with `/source on|off` for non-secondary posts); secondary official outlets always use quote-style italic attribution. News publishers add at most three selective Persian hashtags, including `#فوری` or `#غیررسمی` only for the matching wfwitness type. Tracking params are stripped by `cleanUrl`; canonical URLs and story fingerprints are used internally for dedup and image lookup only.
 - **Channel signature**: `@channel` is appended to every post **without text isolation so it stays clickable**; auto-detected with `getChat` on channel setup and re-resolved at publish time if missing (`resolveChannelUsername`).
 - **RTL safety**: `directionSafe` wraps Latin/digit runs in Unicode isolates (LRI/PDI) while skipping HTML tags and entities, so Persian/English never render jumbled.
 - **Emoji normalization**: `normalizePost` merges an emoji-only first line into the headline; the prompt caps emojis at 1–3 inline.
-- **Importance = beat + source policy**: the prompt covers Iran, the Middle East, USA/Israel and major world conflicts; each source carries a `profile`, numeric priority, review mode, keyword triage and optional per-scan cap. Short user-reported explosion/attack posts from configured Telegram sources are forced to high importance and auto-publish only when `/autopublish` is on and the source allows it.
-- **Media**: feed extraction supports images and video (`<video>`, media content and video enclosures), plus best-effort `og:image` lookup for manual scans. Downloads have timeouts and a 10 MB cap; publishing falls back video → photo → text, and signed mirror URLs are never logged.
+- **Importance = beat + source policy**: the prompt covers Iran, the Middle East, USA/Israel and major world conflicts; each source carries a `profile`, numeric priority, review mode, keyword triage and optional per-scan cap. wfwitness posts are classified as standard, short, urgent, or rumor; official feeds use the secondary template. Short user-reported explosion/attack posts are forced to high importance and auto-publish only when `/autopublish` is on and the source allows it. Mirror copies of stories already covered by official sources are rejected as duplicates.
+- **Media**: feed extraction retains ordered `media`, `images`, and `videos` arrays from `<img>`, `<video>`, media content/thumbnails, and enclosures, plus best-effort `og:image` lookup for manual scans. Downloads have timeouts and a 10 MB cap; Cloudflare and Actions publish media groups (10 per group) with sequential URL/download and text fallbacks. Signed mirror URLs are never logged.
 - **Admin-only Control Room**: non-admin messages and forwards are refused; one-time `/setup` bootstrap before the first admin exists. Callbacks are admin-checked too. `/start` and `/help` provide inline quick actions; `/status` shows priority sources, scan mode, tracked-fetch total and lock remaining time; `/sourcelist` shows policy/media metadata; **`/sourcestats`** reports cumulative per-source fetch outcomes and current queue/published counts; `/scan` reports the exact batch and triage/dedup counts.
 - **Secrets never in code or chat**: bot token and LLM keys live only in platform secrets (Cloudflare / GitHub Actions / BotFather CLI token).
-- **LLM resilience**: providers are tried in order (Groq → Gemini → optional OpenRouter); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL`/`OPENROUTER_MODEL` override defaults. HTTP 429 rate limits don't burn item retries — the item stays `new` and the scan stops early; rate-limited provider attempts and scan items have a one-second gap, and multiple keys can be supplied as comma-separated `GROQ_API_KEYS`, `GEMINI_API_KEYS`, or `OPENROUTER_API_KEYS` secrets for fallback.
+- **LLM resilience**: providers are tried in priority order (Gemini → Groq → optional OpenRouter → custom); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL`/`OPENROUTER_MODEL` override defaults. HTTP 429 rate limits don't burn item retries — the item stays `new` and the scan stops early; rate-limited provider attempts and scan items have a one-second gap, and multiple keys can be supplied as comma-separated `GROQ_API_KEYS`, `GEMINI_API_KEYS`, or `OPENROUTER_API_KEYS` secrets for fallback.
 - **Admin error reports**: scans send the admin a plain-language summary (rate limits, feed errors, failed items with `explainError` hints), and forwarded posts get immediate rate-limit/failure feedback, so the origin of a problem is clear.
 - **Three-day queue retention**: scans remove stale unapproved items (`new`, `draft`, `failed`, `rejected`) and preserve published items. `expired:<guid>` and canonical URL tombstones keep deduplication intact, so cleanup cannot cause old feed stories to be inserted again. `/deletesource` and inactive-source cleanup remove queued items without deleting published history.
-- **AI observability**: every successful generation records its provider, model, and timestamp on the item. The admin-only `/ailog [1-10]` command (default 5) aggregates outcomes by provider/model and lists numbered recent entries with generated and original headlines, source ID/label/link, Tehran timestamps, status, importance, retries, and media type. Source attribution comes from stored item metadata, so it remains visible when public `/source` labeling is off; public channel posts are unchanged.
+- **AI observability**: every successful generation records its provider, model, and timestamp on the item. The admin-only `/ailog [1-10]` command (default 5) aggregates outcomes by provider/model and lists numbered recent entries with generated and original headlines, source ID/label/link, Tehran timestamps, status, importance, retries, and media type/count. Source attribution comes from stored item metadata, so it remains visible when public `/source` labeling is off; public channel posts are unchanged.
 - **Market reports without AI**: prices come from ArzDigital and OilPriceAPI and a fixed Persian template — no LLM call, no neurons, no source line. The full 💰 title and ticker names use HTML `<b>`; percentages use Persian digits and 🟢/🔴/➖ markers, with blank lines around the price block and signature. Market schedule lives in **one** cron trigger with comma-separated hours (`0 8,11,14,17,20 * * *` = Tehran 11:30/14:30/17:30/20:30/23:30), keeping the Free plan's cron-trigger quota (5/account) untouched.
 
 ## Testing

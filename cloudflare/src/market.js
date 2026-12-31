@@ -140,6 +140,7 @@ export async function runMarketReport(store, tg, env) {
     channelUsername,
     includeSource: false,
     signatureBlankLine: true,
+    postStyle: 'market',
   });
   await tg('sendMessage', { chat_id: channelId, text });
   return { published: true, channelId, assets: entries.map((e) => e.label), warnings };

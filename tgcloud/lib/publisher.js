@@ -1,9 +1,10 @@
 import { api, fetch, InputFile } from 'sdk';
-import { buildPostText, postKeyboard } from './format.js';
+import { buildPostText, postStyleForItem } from './format.js';
+import { mediaCandidates } from './media.js';
 
-async function imageBytesFromUrl(url) {
+async function mediaBytesFromUrl(url) {
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`image HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`media HTTP ${res.status}`);
   const chunks = [];
   for await (const chunk of res.body) chunks.push(chunk);
   const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
@@ -15,28 +16,49 @@ async function imageBytesFromUrl(url) {
   return bytes;
 }
 
+async function sendCandidate(candidate, channelId, caption) {
+  const bytes = candidate.fileId ? await api.getFileContent(candidate.fileId) : await mediaBytesFromUrl(candidate.url);
+  const isVideo = candidate.type === 'video';
+  const input = new InputFile(bytes, isVideo ? 'video.mp4' : 'photo.jpg', { type: isVideo ? 'video/mp4' : 'image/jpeg' });
+  if (isVideo) {
+    return api.sendVideo({ chat_id: channelId, video: input, caption: caption.slice(0, 1000), parse_mode: 'HTML' });
+  }
+  return api.sendPhoto({ chat_id: channelId, photo: input, caption: caption.slice(0, 1000), parse_mode: 'HTML' });
+}
+
 export async function publishItem(item, { channelId, sourceName }) {
+  const raw = item.raw && typeof item.raw === 'object' ? item.raw : {};
+  const postStyle = raw.postStyle || postStyleForItem(item);
   const text = buildPostText({
     post: item.post,
     title: item.title,
-    url: item.url,
-    sourceName: sourceName || item.raw?.sourceName,
+    sourceLabel: raw.sourceLabel || sourceName || raw.sourceName,
+    channelUsername: raw.channelUsername,
+    includeSource: true,
+    signatureBlankLine: !['urgent', 'rumor', 'short'].includes(postStyle),
+    postStyle,
+    signaturePrefix: '📡 ',
+    hashtags: null,
   });
-  const replyMarkup = postKeyboard(item.url);
-  const photoFileId = item.raw?.photoFileId;
-  const imageUrl = item.raw?.imageUrl;
-  if (photoFileId || imageUrl) {
-    try {
-      const bytes = photoFileId ? await api.getFileContent(photoFileId) : await imageBytesFromUrl(imageUrl);
-      return await api.sendPhoto({
-        chat_id: channelId,
-        photo: new InputFile(bytes, 'photo.jpg', { type: 'image/jpeg' }),
-        caption: text.slice(0, 1000),
-        reply_markup: replyMarkup,
-      });
-    } catch (e) {
-      console.warn('photo publish failed, falling back to text only', { error: e.message });
+  const candidates = mediaCandidates({ ...raw, ...item });
+  if (candidates.length > 0) {
+    let sent = 0;
+    let captionPending = true;
+    let lastResult;
+    for (const candidate of candidates) {
+      try {
+        lastResult = await sendCandidate(candidate, channelId, captionPending ? text : '');
+        captionPending = false;
+        sent += 1;
+      } catch (e) {
+        console.warn('media publish failed', { error: e.message });
+      }
+    }
+    if (sent > 0) {
+      item.publishedMedia = sent === 1 ? candidates[0].type : 'media';
+      item.publishedMediaCount = sent;
+      return lastResult;
     }
   }
-  return api.sendMessage({ chat_id: channelId, text, reply_markup: replyMarkup });
+  return api.sendMessage({ chat_id: channelId, text, parse_mode: 'HTML' });
 }

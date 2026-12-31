@@ -4,14 +4,15 @@ import { pathToFileURL } from 'node:url';
 import { parseFeed, itemGuid, hashText, cleanUrl } from '../tgcloud/lib/rss.js';
 import { classifyForward } from '../tgcloud/lib/forward.js';
 import { explainError } from '../tgcloud/lib/errors.js';
-import { buildPostText, approvalKeyboard, adminMenuKeyboard, normalizeUrgentPost } from '../tgcloud/lib/format.js';
+import { buildPostText, approvalKeyboard, adminMenuKeyboard, normalizeUrgentPost, normalizeShortPost, normalizeSecondaryPost, postStyleForItem } from '../tgcloud/lib/format.js';
 import { directionSafe, sanitizeHtml, normalizePost } from '../tgcloud/lib/text.js';
 import { generatePost } from '../tgcloud/lib/llm.js';
-import { DEFAULT_SOURCES, DEFAULTS, mergeSources, findDefaultSource, reconcileSources, applySourcePreset, SOURCE_PRESET_VERSION } from '../tgcloud/lib/config.js';
+import { DEFAULT_SOURCES, DEFAULTS, PROVIDER_PRIORITY, mergeSources, findDefaultSource, reconcileSources, applySourcePreset, SOURCE_PRESET_VERSION, isRetiredSourceUrl } from '../tgcloud/lib/config.js';
 import { isStaleItem } from '../tgcloud/lib/items.js';
 import { buildAiLog } from '../tgcloud/lib/aiLog.js';
 import { dedupMetadata, findDuplicate, permanentDedupKeys, createDedupIndex, addDedupItem } from '../tgcloud/lib/dedup.js';
-import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItemsRoundRobin } from '../tgcloud/lib/sourcePolicy.js';
+import { triageItem, shouldDiscardForPolicy, shouldAutoPublish, selectSourceBatch, selectPendingItemsRoundRobin, classifyPostStyle, isWfWitnessSource, isSecondarySource, sourcePostStyle } from '../tgcloud/lib/sourcePolicy.js';
+import { mediaCandidates, mediaSummary } from '../tgcloud/lib/media.js';
 import { ensureSourceScanStat, finalizeSourceStats, buildSourceStatsReport, totalSourceFetches } from '../tgcloud/lib/sourceStats.js';
 import { fetchWithTimeout, readResponseBytes } from '../tgcloud/lib/http.js';
 
@@ -38,6 +39,9 @@ Use the buttons below or these admin commands:
 /ailog [1-10] — detailed AI/source log (default 5)
 /queue — review drafts
 /status — bot status
+
+News styles: wfwitness standard/short/فوری/غیررسمی; secondary outlets use bullets + mandatory source attribution.
+AI priority: Gemini → Groq → OpenRouter. Available photos/videos are published as media groups.
 
 API keys are set only via GitHub Actions secrets, never in chat.`;
 
@@ -107,7 +111,7 @@ function llmProvidersFromEnv() {
   geminiKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'gemini' : `gemini-${i + 1}`, provider: 'gemini', apiKey: key.trim(), model: process.env.GEMINI_MODEL || null }));
   const openRouterKeys = [process.env.OPENROUTER_API_KEY, ...(process.env.OPENROUTER_API_KEYS || '').split(',')].filter((k) => k && k.trim());
   openRouterKeys.forEach((key, i) => providers.push({ id: i === 0 ? 'openrouter' : `openrouter-${i + 1}`, provider: 'openrouter', apiKey: key.trim(), model: process.env.OPENROUTER_MODEL || null }));
-  return providers;
+  return providers.sort((a, b) => (PROVIDER_PRIORITY[a.provider] ?? 99) - (PROVIDER_PRIORITY[b.provider] ?? 99));
 }
 
 async function notifyAdmins(state, text, replyMarkup) {
@@ -212,6 +216,38 @@ async function sendMediaUrl(method, chatId, url, caption, field) {
   return data.result;
 }
 
+async function sendMediaGroup(chatId, candidates, caption) {
+  const media = candidates.slice(0, 10).map((candidate, index) => ({
+    type: candidate.type,
+    media: candidate.fileId || candidate.url,
+    ...(index === 0 ? { caption: caption.slice(0, 1000), parse_mode: 'HTML' } : {}),
+  }));
+  return tg('sendMediaGroup', { chat_id: String(chatId), media });
+}
+
+async function sendCandidate(chatId, candidate, caption) {
+  if (candidate.type === 'video') {
+    if (candidate.url) {
+      try {
+        return await sendMediaUrl('sendVideo', chatId, candidate.url, caption, 'video');
+      } catch (e) {
+        console.warn('video URL publish failed, trying download', { error: e.message });
+      }
+    }
+    const bytes = candidate.fileId ? await telegramFileBytes(candidate.fileId) : await fetchBytes(candidate.url);
+    return sendVideo(chatId, bytes, caption);
+  }
+  if (candidate.url) {
+    try {
+      return await sendMediaUrl('sendPhoto', chatId, candidate.url, caption, 'photo');
+    } catch (e) {
+      console.warn('photo URL publish failed, trying download', { error: e.message });
+    }
+  }
+  const bytes = candidate.fileId ? await telegramFileBytes(candidate.fileId) : await fetchBytes(candidate.url);
+  return sendPhoto(chatId, bytes, caption);
+}
+
 async function publishItem(state, item) {
   if (!state.channelUsername && state.channelId) {
     try {
@@ -221,47 +257,65 @@ async function publishItem(state, item) {
       console.warn('getChat failed', { error: e.message });
     }
   }
-  const text = buildPostText({ post: item.post, title: item.title, sourceLabel: item.sourceLabel || item.sourceName, channelUsername: state.channelUsername, includeSource: state.showSource !== false, signatureBlankLine: !item.urgent });
+  const postStyle = postStyleForItem(item);
+  const text = buildPostText({
+    post: item.post,
+    title: item.title,
+    sourceLabel: item.sourceLabel || item.sourceName,
+    channelUsername: state.channelUsername,
+    includeSource: state.showSource !== false,
+    signatureBlankLine: !['urgent', 'rumor', 'short'].includes(postStyle),
+    postStyle,
+    signaturePrefix: '📡 ',
+    hashtags: null,
+  });
   const mediaAllowed = !['text_only', 'none'].includes(item.mediaPolicy);
-  if (mediaAllowed && (item.videoFileId || item.videoUrl)) {
-    if (item.videoUrl) {
-      try {
-        const result = await sendMediaUrl('sendVideo', state.channelId, item.videoUrl, text, 'video');
-        item.publishedMedia = 'video';
-        return result;
-      } catch (e) {
-        console.warn('video URL publish failed, trying download', { error: e.message });
-      }
-    }
+  const candidates = mediaAllowed ? mediaCandidates(item) : [];
+  if (candidates.length === 1) {
+    const candidate = candidates[0];
     try {
-      const bytes = item.videoFileId ? await telegramFileBytes(item.videoFileId) : await fetchBytes(item.videoUrl);
-      const result = await sendVideo(state.channelId, bytes, text);
-      item.publishedMedia = 'video';
+      const result = await sendCandidate(state.channelId, candidate, text);
+      item.publishedMedia = candidate.type;
+      item.publishedMediaCount = 1;
       return result;
     } catch (e) {
-      console.warn('video publish failed, falling back to other media', { error: e.message });
+      console.warn('media publish failed, falling back to text only', { error: e.message });
     }
   }
-  if (mediaAllowed && (item.photoFileId || item.imageUrl)) {
-    if (item.imageUrl) {
+  if (candidates.length > 1) {
+    let groupSent = 0;
+    let lastResult;
+    try {
+      for (let offset = 0; offset < candidates.length; offset += 10) {
+        const chunk = candidates.slice(offset, offset + 10);
+        lastResult = await sendMediaGroup(state.channelId, chunk, groupSent === 0 ? text : '');
+        groupSent += chunk.length;
+      }
+      item.publishedMedia = 'media_group';
+      item.publishedMediaCount = groupSent;
+      return lastResult;
+    } catch (e) {
+      console.warn('media group publish failed, trying sequential media', { error: e.message });
+    }
+    let sent = groupSent;
+    let captionPending = groupSent === 0;
+    for (let index = groupSent; index < candidates.length; index += 1) {
       try {
-        const result = await sendMediaUrl('sendPhoto', state.channelId, item.imageUrl, text, 'photo');
-        item.publishedMedia = 'photo';
-        return result;
+        await sendCandidate(state.channelId, candidates[index], captionPending ? text : '');
+        captionPending = false;
+        sent += 1;
       } catch (e) {
-        console.warn('photo URL publish failed, trying download', { error: e.message });
+        console.warn('sequential media publish failed', { error: e.message });
       }
     }
-    try {
-      const bytes = item.photoFileId ? await telegramFileBytes(item.photoFileId) : await fetchBytes(item.imageUrl);
-      const result = await sendPhoto(state.channelId, bytes, text);
-      item.publishedMedia = 'photo';
-      return result;
-    } catch (e) {
-      console.warn('photo publish failed, falling back to text only', { error: e.message });
+    if (sent > 0) {
+      item.publishedMedia = 'media';
+      item.publishedMediaCount = sent;
+      return { message_id: null };
     }
   }
   item.publishedMedia = 'text';
+  item.publishedMediaCount = 0;
   return tg('sendMessage', { chat_id: state.channelId, text });
 }
 
@@ -279,8 +333,30 @@ async function processItem(state, item, options = {}) {
     item.error = `Skipped by source triage: ${triage.reason}`;
     return 'discarded';
   }
-  if (triage.urgent) item.urgent = triage.urgent;
-  else if (item.sourceId !== 'forward') delete item.urgent;
+  const postStyle = item.sourceId === 'forward' ? postStyleForItem(item) : classifyPostStyle(item, source);
+  item.postStyle = postStyle;
+  if (item.sourceId === 'forward') {
+    if (item.urgent) item.postStyle = item.urgent.type === 'rumor' ? 'rumor' : 'urgent';
+  } else if (postStyle === 'urgent') {
+    item.urgent = { type: 'report' };
+  } else if (postStyle === 'rumor') {
+    item.urgent = { type: 'rumor' };
+  } else {
+    delete item.urgent;
+  }
+  if (isWfWitnessSource(source)) {
+    const officialItems = Object.values(state.items).filter((entry) => {
+      if (entry.sourceId === item.sourceId || ['rejected', 'failed'].includes(entry.status)) return false;
+      const officialSource = state.sources.find((sourceEntry) => sourceEntry.id === entry.sourceId);
+      return officialSource && isSecondarySource(officialSource);
+    });
+    const duplicateCandidate = item.dedup ? item : { ...item, dedup: dedupMetadata(item) };
+    if (officialItems.length > 0 && findDuplicate(duplicateCandidate, null, { now: Date.now(), index: createDedupIndex(officialItems) })) {
+      item.status = 'rejected';
+      item.error = 'Duplicate of an official secondary source';
+      return 'discarded';
+    }
+  }
   const providers = llmProvidersFromEnv();
   if (providers.length === 0) {
     console.log('no LLM keys configured, leaving item new', { itemId: item.id });
@@ -290,9 +366,17 @@ async function processItem(state, item, options = {}) {
     const { text, importance, provider, model } = await generatePost({
       fetchFn: (url, opts) => fetchWithTimeout(fetch, url, opts, DEFAULTS.fetchTimeoutMs),
       providers,
-      item: { title: item.title, content: item.content, url: item.url, sourceName: source?.name || item.sourceName, sourceProfile: source?.profile || item.sourceProfile, urgent: item.urgent },
+      item: { title: item.title, content: item.content, url: item.url, sourceName: source?.name || item.sourceName, sourceProfile: source?.profile || item.sourceProfile, urgent: item.urgent, postStyle: item.postStyle },
     });
-    item.post = item.urgent ? normalizeUrgentPost(text, item.urgent.type) : normalizePost(text);
+    if (item.postStyle === 'urgent' || item.postStyle === 'rumor') {
+      item.post = normalizeUrgentPost(text, item.postStyle === 'rumor' ? 'rumor' : 'report');
+    } else if (item.postStyle === 'short') {
+      item.post = normalizeShortPost(text);
+    } else if (item.postStyle === 'secondary') {
+      item.post = normalizeSecondaryPost(text);
+    } else {
+      item.post = normalizePost(text);
+    }
     item.importance = item.urgent ? 'high' : importance;
     item.ai = { provider, model, generatedAt: new Date().toISOString() };
     item.error = null;
@@ -361,7 +445,11 @@ async function scanUnlocked(state, options = {}) {
   stats.sources = selection.sources.map((source) => source.id);
   stats.nextCursor = selection.nextCursor;
   const index = createDedupIndex(Object.values(state.items));
-  for (const source of selection.sources) {
+  const ingestionSources = [...selection.sources].sort((a, b) => {
+    const rank = (source) => sourcePostStyle(source) === 'secondary' ? 0 : sourcePostStyle(source) === 'wfwitness' ? 2 : 1;
+    return rank(a) - rank(b);
+  });
+  for (const source of ingestionSources) {
     const sourceStat = ensureSourceScanStat(currentSourceStats, source.id);
     try {
       const res = await fetchWithTimeout(fetch, source.url, {}, DEFAULTS.fetchTimeoutMs);
@@ -384,7 +472,10 @@ async function scanUnlocked(state, options = {}) {
           url: cleanUrl(feedItem.link),
           content: feedItem.content || '',
           imageUrl: feedItem.image || null,
+          images: feedItem.images || (feedItem.image ? [feedItem.image] : []),
           videoUrl: feedItem.videoUrl || null,
+          videos: feedItem.videos || (feedItem.videoUrl ? [feedItem.videoUrl] : []),
+          media: feedItem.media || [],
           mediaPolicy: source.mediaPolicy || 'auto',
           feedPublishedAt: feedItem.published || null,
           contentLineCount: feedItem.contentLineCount ?? 0,
@@ -392,6 +483,8 @@ async function scanUnlocked(state, options = {}) {
           retries: 0,
           createdAt: new Date().toISOString(),
         };
+        candidate.sourceKind = sourcePostStyle(source);
+        candidate.postStyle = classifyPostStyle(candidate, source);
         candidate.dedup = dedupMetadata(candidate);
         const triage = triageItem(candidate, source);
         if (triage.urgent) candidate.urgent = triage.urgent;
@@ -532,6 +625,7 @@ async function handleMessage(state, message) {
     return reply(message.chat.id, `📊 Iran Line Control Room
 
 Destination: ${state.channelId ?? '❌ not set'} | Auto-publish: ${state.autoPublish ? '✅ on' : '⏸ off'}
+AI priority: Gemini → Groq → OpenRouter
 Sources: ${state.sources.length} (${state.sources.filter((source) => source.active !== false).length} active)
 Top priority: ${topSources || 'none'}
 New: ${counts.new || 0} | Drafts: ${counts.draft || 0} | Published: ${counts.published || 0}
@@ -630,11 +724,12 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
           return reply(message.chat.id, `Source label is currently: ${state.showSource !== false ? 'ON' : 'OFF'}\nUsage: /source <on|off>`);
         }
         state.showSource = mode === 'on';
-        return reply(message.chat.id, mode === 'on' ? '✅ Source label will be shown in posts.' : '⏸ Source label hidden in posts.');
+        return reply(message.chat.id, mode === 'on' ? '✅ Source label will be shown in posts. Secondary outlets always keep their source attribution.' : '⏸ Source label hidden in posts. Secondary outlets always keep their source attribution.');
       }
       case '/addsource': {
         const url = args[0];
         if (!url || !/^https?:\/\//i.test(url)) return reply(message.chat.id, 'Usage: /addsource <rss_url> [name]');
+        if (isRetiredSourceUrl(url)) return reply(message.chat.id, 'This source is retired by the current editorial policy and cannot be re-added.');
         const preset = findDefaultSource(url);
         const existing = state.sources.find((source) => source.url === url || (preset && source.id === preset.id));
         if (existing) {
@@ -661,7 +756,7 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
       case '/sourcelist': {
         if (state.sources.length === 0) return reply(message.chat.id, 'No sources added yet.');
         const lines = state.sources.map((source, index) => {
-          const role = source.telegramMirror ? 'Telegram primary' : (source.priority || 50) >= 55 ? 'International core' : (source.priority || 50) <= 20 ? 'Iranian review' : 'Source';
+          const role = sourcePostStyle(source) === 'wfwitness' ? 'Telegram primary' : (source.priority || 50) >= 55 ? 'Secondary official' : (source.priority || 50) <= 20 ? 'Iranian review' : 'Secondary source';
           const mode = REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || 'Auto important';
           return `${index + 1}. ${source.active !== false ? '✅' : '⛔'} ${source.name} — P${source.priority || 50}\n   ${role} | ${mode} | ${source.mediaPolicy || 'auto'} media\n   id: ${source.id}\n   ${source.url}`;
         });
@@ -706,7 +801,7 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
         if (drafts.length === 0) return reply(message.chat.id, '📭 Draft queue is empty.');
         for (const item of drafts) {
           const badge = item.urgent ? '🚨 URGENT' : item.importance === 'high' ? '🔥 HIGH' : '📝 REVIEW';
-          const media = item.videoFileId || item.videoUrl ? 'video' : item.photoFileId || item.imageUrl ? 'photo' : 'text';
+          const media = mediaSummary(item);
           await reply(message.chat.id, `📰 Draft #${item.id} ${badge}\nSource: ${item.sourceLabel || item.sourceName || item.sourceId} | Importance: ${item.importance || 'unknown'} | Media: ${media}\n\n${item.post || item.title || ''}`, { reply_markup: approvalKeyboard(item.id) });
         }
         return;

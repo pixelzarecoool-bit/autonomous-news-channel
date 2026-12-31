@@ -21,7 +21,9 @@ The mirrors below returned HTTP 200 and parsed as RSS. They expose the original 
 
 These are third-party, polling mirrors, not official Telegram feeds. Availability, freshness, terms of use, signed-media URL expiry, and long-term reliability are not guaranteed.
 
-**Media findings:** sampled mirror items contained images and original Telegram links. Some items also contained escaped `<video src>` references to third-party signed CDN URLs. The parser now extracts `videoUrl` from embedded video, media-content, and video-enclosure tags, and publishing tries video before photo/text. Remote media URLs are sent through Telegram directly when supported, with bounded download fallback; `/ailog` records the media type that actually published. Signed URLs can expire and RSS does not provide Telegram file IDs, so media is best-effort and must fall back cleanly. Native photo/video file IDs remain available through forwarded posts.
+**Media findings:** sampled mirror items contained images and original Telegram links. Some items also contained escaped `<video src>` references to third-party signed CDN URLs. The parser now retains ordered `media`, `images`, and `videos` arrays from embedded images, video, media-content/thumbnail, and enclosure tags. Cloudflare and Actions publish all available candidates as Telegram media groups (10 per group), with sequential URL/download and text fallbacks; `/ailog` and `/queue` record media counts. Signed URLs can expire and RSS does not provide Telegram file IDs, so media is best-effort and signed URLs are never logged. Native photo/video file IDs remain available through forwarded posts.
+
+**Editorial policy:** VahidOnline mirrors are retained above only as historical research and are retired by source preset version 3. They are not active defaults and their URLs are rejected by `/addsource`.
 
 ## Official feeds tested
 
@@ -45,7 +47,7 @@ Official feeds are preferable when they cover the same outlet: they are direct s
 | Guardian World | https://www.theguardian.com/world/rss | HTTP 200; 45 items, all with images |
 | France24 English | https://www.france24.com/en/rss | HTTP 200; 24 items, 23 with images |
 | BBC Persian | https://www.bbc.co.uk/persian/index.xml | HTTP 200; 29 items, all with images |
-| Al Jazeera | https://www.aljazeera.com/xml/rss/all.xml | HTTP 200; parser found 25 items despite a text/html content-type |
+| Al Jazeera (retired; research only) | https://www.aljazeera.com/xml/rss/all.xml | HTTP 200; parser found 25 items despite a text/html content-type; not active by preset v3 |
 
 Do not use `https://ecoiran.com/feed` or `https://factnameh.com/feed`; both returned HTTP 404 during testing. France24's `/fa/rss` path also returned 404. AP (`https://apnews.com/index.rss`) and Sky News (`https://news.sky.com/rss`) returned 403 from this sandbox and should not be activated until tested from the deployed Worker.
 
@@ -53,22 +55,20 @@ Do not use `https://ecoiran.com/feed` or `https://factnameh.com/feed`; both retu
 
 | Source | Priority | Review / triage |
 |---|---:|---|
-| wfwitness Telegram mirror | 100 | Auto-important; urgent short incident reports enabled |
-| VahidOnline Telegram mirror | 90 | Important-only; beat-keyword triage; urgent reports; maximum 1 item/scan |
-| Guardian World | 80 | Auto-important international core |
-| Al Jazeera | 75 | Auto-important international core |
-| NYT World | 70 | Auto-important international core |
-| Axios | 65 | Auto-important international core |
-| Euronews / BBC Persian | 60 | Auto-important international core |
-| BBC World / Middle East Eye | 55 | Auto-important international core |
+| wfwitness Telegram mirror | 100 | Primary; auto-important; standard/short/urgent/rumor classification |
+| Guardian World | 80 | Secondary official; auto-important |
+| NYT World | 70 | Secondary official; auto-important |
+| Axios | 65 | Secondary official; auto-important |
+| Euronews / BBC Persian | 60 | Secondary official; auto-important |
+| BBC World | 55 | Secondary official; auto-important |
 | IRNA | 20 | Single retained Iranian source; admin review; maximum 1 item/scan |
 
-Unknown custom URLs added through `/addsource` start in `draft_only` mode. Built-in preset URLs receive their configured policy automatically.
+VahidOnline, Al Jazeera, and Middle East Eye are retired by preset v3 and cannot be re-added through `/addsource`. Unknown custom URLs start in `draft_only` mode. Built-in preset URLs receive their configured policy automatically. Secondary sources always show quote-style `منبع:` attribution, regardless of `/source`.
 
 ## Recommended rollout
 
-1. After this PR is deployed, a one-time versioned migration updates non-empty Cloudflare source lists: it adds missing presets and removes `isna`, `hamshahri`, `tabnak` and `zoomit`. Custom sources and published history are preserved, and retired sources' unapproved queue items are cleaned on the next scan. An intentionally empty list is marked as migrated and is not automatically repopulated. `/addsource` and `/deletesource` remain available for manual adjustments.
+1. After this PR is deployed, the version-3 migration updates non-empty Cloudflare source lists: it adds missing presets and removes `isna`, `hamshahri`, `tabnak`, `zoomit`, `vahidonline`, `aljazeera` and `middle-east-eye` by ID or URL. Custom sources and published history are preserved, and retired sources' unapproved queue items are cleaned on the next scan. An intentionally empty list is marked as migrated and is not automatically repopulated. `/addsource` and `/deletesource` remain available for manual adjustments.
 2. Use the `*/5 * * * *` news cron: it checks every active source concurrently with bounded per-feed items and fair pending-item rotation. If deploying through the dashboard, update the trigger there as well as deploying `cloudflare/worker.bundle.js`.
 3. For a new mirror, establish a first-scan backlog baseline rather than queueing old posts. Deduplicate by original Telegram URL, then apply canonical URL and story-level deduplication.
-4. Urgent short explosion/attack reports from configured Telegram sources are forced to high importance and formatted as one Persian line with `گزارش مردمی` or `شایعه`. They auto-publish only when `/autopublish` is on and the source policy allows it; uncertainty must remain visible.
-5. Treat media as best-effort: video → photo → text fallback, bounded downloads, and no logging of signed media URLs. Keep deduplication and source-specific review policies active across every feed.
+4. wfwitness standard posts use a bold headline, brief explanation and 1–3 relevant emojis; short posts use 📰 and one line; urgent/rumor posts use `🚨 <b>فوری:</b>` or `⚠️ <b>غیررسمی:</b>` with one emoji. Urgent reports auto-publish only when `/autopublish` is on and policy allows it; uncertainty must remain visible. Secondary official posts use their own outlet-perspective bullet template and mandatory attribution. Mirror copies of official stories are suppressed.
+5. Treat media as best-effort: all extracted candidates are sent in media groups where supported, with sequential URL/download and text fallbacks, bounded downloads, and no logging of signed media URLs. Keep deduplication and source-specific review policies active across every feed.

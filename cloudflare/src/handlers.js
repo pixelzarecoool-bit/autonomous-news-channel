@@ -2,7 +2,9 @@ import { hashText } from '../../tgcloud/lib/rss.js';
 import { classifyForward } from '../../tgcloud/lib/forward.js';
 import { explainError } from '../../tgcloud/lib/errors.js';
 import { approvalKeyboard, adminMenuKeyboard } from '../../tgcloud/lib/format.js';
-import { applySourcePreset, findDefaultSource } from '../../tgcloud/lib/config.js';
+import { applySourcePreset, findDefaultSource, isRetiredSourceUrl } from '../../tgcloud/lib/config.js';
+import { sourcePostStyle } from '../../tgcloud/lib/sourcePolicy.js';
+import { mediaSummary } from '../../tgcloud/lib/media.js';
 import { directionSafe, sanitizeHtml } from '../../tgcloud/lib/text.js';
 import { publishItem } from './publisher.js';
 import { processItem, purgeSourceItems, scan } from './processor.js';
@@ -30,6 +32,9 @@ Use the buttons below or these admin commands:
 /ailog [1-10] — detailed AI/source log (default 5)
 /queue — review drafts
 /status — bot status
+
+News styles: wfwitness standard/short/فوری/غیررسمی; secondary outlets use bullets + mandatory source attribution.
+AI priority: Gemini → Groq → OpenRouter. Available photos/videos are published as media groups.
 
 API keys are set only via platform secrets, never in chat.`;
 
@@ -110,6 +115,7 @@ export async function handleMessage(store, tg, env, message) {
     return reply(tg, message.chat.id, `📊 Iran Line Control Room
 
 Destination: ${channelId ?? '❌ not set'} | Auto-publish: ${autoPublish ? '✅ on' : '⏸ off'}
+AI priority: Gemini → Groq → OpenRouter
 Sources: ${sources.length} (${sources.filter((s) => s.active !== false).length} active)
 Top priority: ${topSources || 'none'}
 New: ${count('new')} | Drafts: ${count('draft')} | Published: ${count('published')}
@@ -198,11 +204,12 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
           return reply(tg, message.chat.id, `Source label is currently: ${current ? 'ON' : 'OFF'}\nUsage: /source <on|off>`);
         }
         await store.setSetting('show_source', mode === 'on');
-        return reply(tg, message.chat.id, mode === 'on' ? '✅ Source label will be shown in posts.' : '⏸ Source label hidden in posts.');
+        return reply(tg, message.chat.id, mode === 'on' ? '✅ Source label will be shown in posts. Secondary outlets always keep their source attribution.' : '⏸ Source label hidden in posts. Secondary outlets always keep their source attribution.');
       }
       case '/addsource': {
         const url = args[0];
         if (!url || !/^https?:\/\//i.test(url)) return reply(tg, message.chat.id, 'Usage: /addsource <rss_url> [name]');
+        if (isRetiredSourceUrl(url)) return reply(tg, message.chat.id, 'This source is retired by the current editorial policy and cannot be re-added.');
         const sources = await store.getSources();
         const preset = findDefaultSource(url);
         const existing = sources.find((source) => source.url === url || (preset && source.id === preset.id));
@@ -237,7 +244,7 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
         const sources = await store.getSources();
         if (sources.length === 0) return reply(tg, message.chat.id, 'No sources added yet.');
         const lines = sources.map((source, index) => {
-          const role = source.telegramMirror ? 'Telegram primary' : (source.priority || 50) >= 55 ? 'International core' : (source.priority || 50) <= 20 ? 'Iranian review' : 'Source';
+          const role = sourcePostStyle(source) === 'wfwitness' ? 'Telegram primary' : (source.priority || 50) >= 55 ? 'Secondary official' : (source.priority || 50) <= 20 ? 'Iranian review' : 'Secondary source';
           const mode = REVIEW_MODE_LABELS[source.reviewMode] || source.reviewMode || 'Auto important';
           return `${index + 1}. ${source.active !== false ? '✅' : '⛔'} ${source.name} — P${source.priority || 50}\n   ${role} | ${mode} | ${source.mediaPolicy || 'auto'} media\n   id: ${source.id}\n   ${source.url}`;
         });
@@ -294,7 +301,7 @@ Scan lock: ${lockSeconds === null ? 'none' : `${lockSeconds}s remaining`}`, { re
         if (drafts.length === 0) return reply(tg, message.chat.id, '📭 Draft queue is empty.');
         for (const item of drafts) {
           const badge = item.urgent ? '🚨 URGENT' : item.importance === 'high' ? '🔥 HIGH' : '📝 REVIEW';
-          const media = item.videoFileId || item.videoUrl ? 'video' : item.photoFileId || item.imageUrl ? 'photo' : 'text';
+          const media = mediaSummary(item);
           await reply(tg, message.chat.id, `📰 Draft #${item.id} ${badge}\nSource: ${item.sourceLabel || item.sourceName || item.sourceId} | Importance: ${item.importance || 'unknown'} | Media: ${media}\n\n${item.post || item.title || ''}`, { reply_markup: approvalKeyboard(item.id) });
         }
         return;

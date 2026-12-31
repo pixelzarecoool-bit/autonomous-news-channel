@@ -1,4 +1,5 @@
-import { buildPostText } from '../../tgcloud/lib/format.js';
+import { buildPostText, postStyleForItem } from '../../tgcloud/lib/format.js';
+import { mediaCandidates } from '../../tgcloud/lib/media.js';
 import { fetchWithTimeout, readResponseBytes } from '../../tgcloud/lib/http.js';
 import { DEFAULTS } from '../../tgcloud/lib/config.js';
 
@@ -59,54 +60,104 @@ async function sendMediaUrl(env, method, chatId, url, caption, field) {
   return data.result;
 }
 
+async function sendMediaGroup(env, chatId, candidates, caption) {
+  const media = candidates.slice(0, 10).map((candidate, index) => ({
+    type: candidate.type,
+    media: candidate.fileId || candidate.url,
+    ...(index === 0 ? { caption: caption.slice(0, 1000), parse_mode: 'HTML' } : {}),
+  }));
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMediaGroup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: String(chatId), media }),
+  }, TELEGRAM_TIMEOUT_MS);
+  const data = await res.json();
+  if (!data.ok) throw new Error(`sendMediaGroup: ${data.description}`);
+  return data.result;
+}
+
+async function sendCandidate(env, chatId, candidate, caption) {
+  if (candidate.type === 'video') {
+    if (candidate.url) {
+      try {
+        return await sendMediaUrl(env, 'sendVideo', chatId, candidate.url, caption, 'video');
+      } catch (e) {
+        console.warn('video URL publish failed, trying download', { error: e.message });
+      }
+    }
+    const bytes = candidate.fileId ? await telegramFileBytes(env, candidate.fileId) : await fetchBytes(candidate.url);
+    return sendVideo(env, chatId, bytes, caption);
+  }
+  if (candidate.url) {
+    try {
+      return await sendMediaUrl(env, 'sendPhoto', chatId, candidate.url, caption, 'photo');
+    } catch (e) {
+      console.warn('photo URL publish failed, trying download', { error: e.message });
+    }
+  }
+  const bytes = candidate.fileId ? await telegramFileBytes(env, candidate.fileId) : await fetchBytes(candidate.url);
+  return sendPhoto(env, chatId, bytes, caption);
+}
+
 export async function publishItem(env, tg, channelId, item, channelUsername, includeSource = true) {
+  const postStyle = postStyleForItem(item);
   const text = buildPostText({
     post: item.post,
     title: item.title,
     sourceLabel: item.sourceLabel || item.sourceName,
     channelUsername,
     includeSource,
-    signatureBlankLine: !item.urgent,
+    signatureBlankLine: !['urgent', 'rumor', 'short'].includes(postStyle),
+    postStyle,
+    signaturePrefix: '📡 ',
+    hashtags: null,
   });
   const mediaAllowed = !['text_only', 'none'].includes(item.mediaPolicy);
-  if (mediaAllowed && (item.videoFileId || item.videoUrl)) {
-    if (item.videoUrl) {
-      try {
-        const result = await sendMediaUrl(env, 'sendVideo', channelId, item.videoUrl, text, 'video');
-        item.publishedMedia = 'video';
-        return result;
-      } catch (e) {
-        console.warn('video URL publish failed, trying download', { error: e.message });
-      }
-    }
+  const candidates = mediaAllowed ? mediaCandidates(item) : [];
+  if (candidates.length === 1) {
+    const candidate = candidates[0];
     try {
-      const bytes = item.videoFileId ? await telegramFileBytes(env, item.videoFileId) : await fetchBytes(item.videoUrl);
-      const result = await sendVideo(env, channelId, bytes, text);
-      item.publishedMedia = 'video';
+      const result = await sendCandidate(env, channelId, candidate, text);
+      item.publishedMedia = candidate.type;
+      item.publishedMediaCount = 1;
       return result;
     } catch (e) {
-      console.warn('video publish failed, falling back to other media', { error: e.message });
+      console.warn('media publish failed, falling back to text only', { error: e.message });
     }
   }
-  if (mediaAllowed && (item.photoFileId || item.imageUrl)) {
-    if (item.imageUrl) {
+  if (candidates.length > 1) {
+    let groupSent = 0;
+    let lastResult;
+    try {
+      for (let offset = 0; offset < candidates.length; offset += 10) {
+        const chunk = candidates.slice(offset, offset + 10);
+        lastResult = await sendMediaGroup(env, channelId, chunk, groupSent === 0 ? text : '');
+        groupSent += chunk.length;
+      }
+      item.publishedMedia = 'media_group';
+      item.publishedMediaCount = groupSent;
+      return lastResult;
+    } catch (e) {
+      console.warn('media group publish failed, trying sequential media', { error: e.message });
+    }
+    let sent = groupSent;
+    let captionPending = groupSent === 0;
+    for (let index = groupSent; index < candidates.length; index += 1) {
       try {
-        const result = await sendMediaUrl(env, 'sendPhoto', channelId, item.imageUrl, text, 'photo');
-        item.publishedMedia = 'photo';
-        return result;
+        await sendCandidate(env, channelId, candidates[index], captionPending ? text : '');
+        captionPending = false;
+        sent += 1;
       } catch (e) {
-        console.warn('photo URL publish failed, trying download', { error: e.message });
+        console.warn('sequential media publish failed', { error: e.message });
       }
     }
-    try {
-      const bytes = item.photoFileId ? await telegramFileBytes(env, item.photoFileId) : await fetchBytes(item.imageUrl);
-      const result = await sendPhoto(env, channelId, bytes, text);
-      item.publishedMedia = 'photo';
-      return result;
-    } catch (e) {
-      console.warn('photo publish failed, falling back to text only', { error: e.message });
+    if (sent > 0) {
+      item.publishedMedia = 'media';
+      item.publishedMediaCount = sent;
+      return { message_id: null };
     }
   }
   item.publishedMedia = 'text';
+  item.publishedMediaCount = 0;
   return tg('sendMessage', { chat_id: channelId, text });
 }

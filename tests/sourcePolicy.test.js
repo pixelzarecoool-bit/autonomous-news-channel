@@ -16,11 +16,11 @@ const selectiveSource = { id: 'selective', urgentReports: true, requireBeatKeywo
 
 test('default sources prioritize Telegram and retain one low-priority Iranian feed', () => {
   const wf = DEFAULT_SOURCES.find((source) => source.id === 'wfwitness');
-  const vahid = DEFAULT_SOURCES.find((source) => source.id === 'vahidonline');
   assert.ok(wf.priority > 90);
   assert.equal(wf.urgentReports, true);
-  assert.ok(vahid.priority < wf.priority);
-  assert.equal(vahid.reviewMode, 'important_only');
+  for (const id of ['vahidonline', 'aljazeera', 'middle-east-eye']) {
+    assert.ok(!DEFAULT_SOURCES.some((source) => source.id === id), id);
+  }
   const iranianSources = DEFAULT_SOURCES.filter((source) => ['irna', 'isna', 'hamshahri', 'tabnak'].includes(source.id));
   assert.deepEqual(iranianSources.map((source) => source.id), ['irna']);
   assert.equal(iranianSources[0].reviewMode, 'admin_review');
@@ -35,12 +35,15 @@ test('source migration adds presets and retires old Iranian feeds without touchi
   assert.equal(migrated.changed, true);
   assert.ok(!migrated.sources.some((source) => source.id === 'isna'));
   assert.ok(migrated.sources.some((source) => source.id === 'custom'));
-  for (const id of ['wfwitness', 'vahidonline', 'guardian-world', 'euronews', 'nyt-world', 'axios', 'irna']) {
+  for (const id of ['wfwitness', 'guardian-world', 'euronews', 'nyt-world', 'axios', 'irna']) {
     assert.ok(migrated.sources.some((source) => source.id === id), id);
+  }
+  for (const id of ['vahidonline', 'aljazeera', 'middle-east-eye']) {
+    assert.ok(!migrated.sources.some((source) => source.id === id), id);
   }
   assert.equal(reconcileSources(migrated.sources).changed, false);
   assert.deepEqual(reconcileSources([]), { sources: [], changed: false });
-  assert.equal(SOURCE_PRESET_VERSION, 2);
+  assert.equal(SOURCE_PRESET_VERSION, 3);
 });
 
 test('scheduled scan defaults cover all sources with bounded per-feed items', () => {
@@ -173,6 +176,6 @@ test('source reconciliation merges duplicate preset URLs and refreshes stale pol
 });
 
 test('urgent formatter keeps one line and preserves uncertainty', () => {
-  assert.equal(normalizeUrgentPost('انفجار در شهر\nمردم در محل هستند', 'report'), '🚨 <b>گزارش مردمی:</b> انفجار در شهر مردم در محل هستند');
-  assert.equal(normalizeUrgentPost('شایعه حمله در جزیره', 'rumor'), 'شایعه حمله در جزیره');
+  assert.equal(normalizeUrgentPost('انفجار در شهر\nمردم در محل هستند', 'report'), '🚨 <b>فوری:</b> انفجار در شهر مردم در محل هستند');
+  assert.equal(normalizeUrgentPost('شایعه حمله در جزیره', 'rumor'), '⚠️ <b>غیررسمی:</b> حمله در جزیره');
 });
