@@ -1133,20 +1133,47 @@ async function sendMediaUrl(env, method, chatId, url, caption, field) {
   if (!data.ok) throw new Error(`${method}: ${data.description}`);
   return data.result;
 }
+async function sendUploadedMediaGroup(env, chatId, candidates, caption) {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  const media = [];
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    const bytes = candidate.fileId ? await telegramFileBytes(env, candidate.fileId) : await fetchBytes(candidate.url);
+    const field = `media${index}`;
+    const isVideo = candidate.type === "video";
+    form.append(field, new Blob([bytes], { type: isVideo ? "video/mp4" : "image/jpeg" }), isVideo ? `video-${index}.mp4` : `photo-${index}.jpg`);
+    media.push({
+      type: candidate.type,
+      media: `attach://${field}`,
+      ...index === 0 ? { caption: caption.slice(0, 1e3), parse_mode: "HTML" } : {}
+    });
+  }
+  form.append("media", JSON.stringify(media));
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMediaGroup`, { method: "POST", body: form }, TELEGRAM_TIMEOUT_MS);
+  const data = await res.json();
+  if (!data.ok) throw new Error(`sendMediaGroup upload: ${data.description}`);
+  return data.result;
+}
 async function sendMediaGroup(env, chatId, candidates, caption) {
   const media = candidates.slice(0, 10).map((candidate, index) => ({
     type: candidate.type,
     media: candidate.fileId || candidate.url,
     ...index === 0 ? { caption: caption.slice(0, 1e3), parse_mode: "HTML" } : {}
   }));
-  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMediaGroup`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: String(chatId), media })
-  }, TELEGRAM_TIMEOUT_MS);
-  const data = await res.json();
-  if (!data.ok) throw new Error(`sendMediaGroup: ${data.description}`);
-  return data.result;
+  try {
+    const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMediaGroup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: String(chatId), media })
+    }, TELEGRAM_TIMEOUT_MS);
+    const data = await res.json();
+    if (!data.ok) throw new Error(`sendMediaGroup: ${data.description}`);
+    return data.result;
+  } catch (e) {
+    console.warn("media group URL publish failed, trying uploaded media", { error: e.message });
+    return sendUploadedMediaGroup(env, chatId, candidates, caption);
+  }
 }
 async function sendCandidate(env, chatId, candidate, caption) {
   if (candidate.type === "video") {
@@ -1209,23 +1236,12 @@ async function publishItem(env, tg, channelId, item, channelUsername, includeSou
       item.publishedMediaCount = groupSent;
       return lastResult;
     } catch (e) {
-      console.warn("media group publish failed, trying sequential media", { error: e.message });
-    }
-    let sent = groupSent;
-    let captionPending = groupSent === 0;
-    for (let index = groupSent; index < candidates.length; index += 1) {
-      try {
-        await sendCandidate(env, channelId, candidates[index], captionPending ? text : "");
-        captionPending = false;
-        sent += 1;
-      } catch (e) {
-        console.warn("sequential media publish failed", { error: e.message });
+      console.warn("media group publish failed", { error: e.message });
+      if (groupSent > 0) {
+        item.publishedMedia = "media_group";
+        item.publishedMediaCount = groupSent;
+        return lastResult;
       }
-    }
-    if (sent > 0) {
-      item.publishedMedia = "media";
-      item.publishedMediaCount = sent;
-      return { message_id: null };
     }
   }
   item.publishedMedia = "text";

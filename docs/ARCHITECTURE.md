@@ -41,7 +41,7 @@ worker.scheduled → processor.scan({ scheduled: true })
        regular posts use the Gemini-first LLM router + model fallback
        store ai.provider, ai.model, ai.generatedAt for the admin AI log
        scheduled runs skip article-image lookup and per-draft admin notifications
-       source policy + autopublish + channel set → publishItem (media groups → sequential media → text fallback)
+       source policy + autopublish + channel set → publishItem (media groups → uploaded album retry → text fallback)
        otherwise → status=draft for review
   5. store last_scan stats, the cumulative per-source fetch ledger, and the pending round-robin cursor in settings
 ```
@@ -93,7 +93,7 @@ cloudflare/src/               Cloudflare Worker runtime (primary)
   telegram.js                 Bot API client with timeouts and HTML parse mode
   processor.js                batched scan + source policy + processItem + optional og:image resolution
   handlers.js                 Control Room commands, callbacks, status/source/queue views (admin-only)
-  publisher.js                channel publishing (media groups → sequential media → text, style-aware attribution)
+  publisher.js                channel publishing (media groups → uploaded album retry → text, style-aware attribution)
   channel.js                  channel setup + username resolution (getChat)
 
 actions/bot.js                GitHub Actions runtime (scan | poll | publish CLI)
@@ -131,7 +131,7 @@ Cron scans only cover RSS sources; Telegram posts arrive via forwarding or (plan
 - **RTL safety**: `directionSafe` wraps Latin/digit runs in Unicode isolates (LRI/PDI) while skipping HTML tags and entities, so Persian/English never render jumbled.
 - **Emoji normalization**: `normalizePost` merges an emoji-only first line into the headline; the prompt caps emojis at 1–3 inline.
 - **Importance = beat + source policy**: the prompt covers Iran, the Middle East, USA/Israel and major world conflicts; each source carries a `profile`, numeric priority, review mode, keyword triage and optional per-scan cap. wfwitness posts are classified as standard, short, urgent, or rumor; official feeds use the secondary template. Short user-reported explosion/attack posts are forced to high importance and auto-publish only when `/autopublish` is on and the source allows it. Mirror copies of stories already covered by official sources are rejected as duplicates.
-- **Media**: feed extraction retains ordered `media`, `images`, and `videos` arrays from `<img>`, `<video>`, media content/thumbnails, and enclosures, plus best-effort `og:image` lookup for manual scans. Downloads have timeouts and a 10 MB cap; Cloudflare and Actions publish media groups (10 per group) with sequential URL/download and text fallbacks. Signed mirror URLs are never logged.
+- **Media**: feed extraction retains ordered `media`, `images`, and `videos` arrays from `<img>`, `<video>`, media content/thumbnails, and enclosures, plus best-effort `og:image` lookup for manual scans. Downloads have timeouts and a 10 MB cap; Cloudflare and Actions publish media groups (10 per group), retry rejected URL albums as multipart uploads, and use one text post if grouping fails instead of split media. Serverless uses SDK `InputFile` media groups. Signed mirror URLs are never logged.
 - **Admin-only Control Room**: non-admin messages and forwards are refused; one-time `/setup` bootstrap before the first admin exists. Callbacks are admin-checked too. `/start` and `/help` provide inline quick actions; `/status` shows priority sources, scan mode, tracked-fetch total and lock remaining time; `/sourcelist` shows policy/media metadata; **`/sourcestats`** reports cumulative per-source fetch outcomes and current queue/published counts; `/scan` reports the exact batch and triage/dedup counts.
 - **Secrets never in code or chat**: bot token and LLM keys live only in platform secrets (Cloudflare / GitHub Actions / BotFather CLI token).
 - **LLM resilience**: providers are tried in priority order (Gemini → Groq → optional OpenRouter → custom); a 404 without an explicit model triggers `/models` discovery and one retry, so model deprecations don't break the bot. `GROQ_MODEL`/`GEMINI_MODEL`/`OPENROUTER_MODEL` override defaults. HTTP 429 rate limits don't burn item retries — the item stays `new` and the scan stops early; rate-limited provider attempts and scan items have a one-second gap, and multiple keys can be supplied as comma-separated `GROQ_API_KEYS`, `GEMINI_API_KEYS`, or `OPENROUTER_API_KEYS` secrets for fallback.
