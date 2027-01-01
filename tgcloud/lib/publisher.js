@@ -16,14 +16,31 @@ async function mediaBytesFromUrl(url) {
   return bytes;
 }
 
-async function sendCandidate(candidate, channelId, caption) {
+async function candidateInput(candidate) {
   const bytes = candidate.fileId ? await api.getFileContent(candidate.fileId) : await mediaBytesFromUrl(candidate.url);
   const isVideo = candidate.type === 'video';
-  const input = new InputFile(bytes, isVideo ? 'video.mp4' : 'photo.jpg', { type: isVideo ? 'video/mp4' : 'image/jpeg' });
-  if (isVideo) {
+  return new InputFile(bytes, isVideo ? 'video.mp4' : 'photo.jpg', { type: isVideo ? 'video/mp4' : 'image/jpeg' });
+}
+
+async function sendCandidate(candidate, channelId, caption) {
+  const input = await candidateInput(candidate);
+  if (candidate.type === 'video') {
     return api.sendVideo({ chat_id: channelId, video: input, caption: caption.slice(0, 1000), parse_mode: 'HTML' });
   }
   return api.sendPhoto({ chat_id: channelId, photo: input, caption: caption.slice(0, 1000), parse_mode: 'HTML' });
+}
+
+async function sendMediaGroup(candidates, channelId, caption) {
+  const media = [];
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    media.push({
+      type: candidate.type,
+      media: await candidateInput(candidate),
+      ...(index === 0 ? { caption: caption.slice(0, 1000), parse_mode: 'HTML' } : {}),
+    });
+  }
+  return api.sendMediaGroup({ chat_id: channelId, media });
 }
 
 export async function publishItem(item, { channelId, sourceName }) {
@@ -41,24 +58,38 @@ export async function publishItem(item, { channelId, sourceName }) {
     hashtags: null,
   });
   const candidates = mediaCandidates({ ...raw, ...item });
-  if (candidates.length > 0) {
-    let sent = 0;
-    let captionPending = true;
-    let lastResult;
-    for (const candidate of candidates) {
-      try {
-        lastResult = await sendCandidate(candidate, channelId, captionPending ? text : '');
-        captionPending = false;
-        sent += 1;
-      } catch (e) {
-        console.warn('media publish failed', { error: e.message });
-      }
-    }
-    if (sent > 0) {
-      item.publishedMedia = sent === 1 ? candidates[0].type : 'media';
-      item.publishedMediaCount = sent;
-      return lastResult;
+  if (candidates.length === 1) {
+    try {
+      const result = await sendCandidate(candidates[0], channelId, text);
+      item.publishedMedia = candidates[0].type;
+      item.publishedMediaCount = 1;
+      return result;
+    } catch (e) {
+      console.warn('media publish failed, falling back to text only', { error: e.message });
     }
   }
+  if (candidates.length > 1) {
+    let groupSent = 0;
+    let lastResult;
+    try {
+      for (let offset = 0; offset < candidates.length; offset += 10) {
+        const chunk = candidates.slice(offset, offset + 10);
+        lastResult = await sendMediaGroup(chunk, channelId, groupSent === 0 ? text : '');
+        groupSent += chunk.length;
+      }
+      item.publishedMedia = 'media_group';
+      item.publishedMediaCount = groupSent;
+      return lastResult;
+    } catch (e) {
+      console.warn('media group publish failed', { error: e.message });
+      if (groupSent > 0) {
+        item.publishedMedia = 'media_group';
+        item.publishedMediaCount = groupSent;
+        return lastResult;
+      }
+    }
+  }
+  item.publishedMedia = 'text';
+  item.publishedMediaCount = 0;
   return api.sendMessage({ chat_id: channelId, text, parse_mode: 'HTML' });
 }

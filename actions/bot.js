@@ -216,13 +216,41 @@ async function sendMediaUrl(method, chatId, url, caption, field) {
   return data.result;
 }
 
+async function sendUploadedMediaGroup(chatId, candidates, caption) {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  const media = [];
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    const bytes = candidate.fileId ? await telegramFileBytes(candidate.fileId) : await fetchBytes(candidate.url);
+    const field = `media${index}`;
+    const isVideo = candidate.type === 'video';
+    form.append(field, new Blob([bytes], { type: isVideo ? 'video/mp4' : 'image/jpeg' }), isVideo ? `video-${index}.mp4` : `photo-${index}.jpg`);
+    media.push({
+      type: candidate.type,
+      media: `attach://${field}`,
+      ...(index === 0 ? { caption: caption.slice(0, 1000), parse_mode: 'HTML' } : {}),
+    });
+  }
+  form.append('media', JSON.stringify(media));
+  const res = await fetchWithTimeout(fetch, `https://api.telegram.org/bot${TOKEN}/sendMediaGroup`, { method: 'POST', body: form }, 20000);
+  const data = await res.json();
+  if (!data.ok) throw new Error(`sendMediaGroup upload: ${data.description}`);
+  return data.result;
+}
+
 async function sendMediaGroup(chatId, candidates, caption) {
   const media = candidates.slice(0, 10).map((candidate, index) => ({
     type: candidate.type,
     media: candidate.fileId || candidate.url,
     ...(index === 0 ? { caption: caption.slice(0, 1000), parse_mode: 'HTML' } : {}),
   }));
-  return tg('sendMediaGroup', { chat_id: String(chatId), media });
+  try {
+    return await tg('sendMediaGroup', { chat_id: String(chatId), media });
+  } catch (e) {
+    console.warn('media group URL publish failed, trying uploaded media', { error: e.message });
+    return sendUploadedMediaGroup(chatId, candidates, caption);
+  }
 }
 
 async function sendCandidate(chatId, candidate, caption) {
@@ -295,23 +323,12 @@ async function publishItem(state, item) {
       item.publishedMediaCount = groupSent;
       return lastResult;
     } catch (e) {
-      console.warn('media group publish failed, trying sequential media', { error: e.message });
-    }
-    let sent = groupSent;
-    let captionPending = groupSent === 0;
-    for (let index = groupSent; index < candidates.length; index += 1) {
-      try {
-        await sendCandidate(state.channelId, candidates[index], captionPending ? text : '');
-        captionPending = false;
-        sent += 1;
-      } catch (e) {
-        console.warn('sequential media publish failed', { error: e.message });
+      console.warn('media group publish failed', { error: e.message });
+      if (groupSent > 0) {
+        item.publishedMedia = 'media_group';
+        item.publishedMediaCount = groupSent;
+        return lastResult;
       }
-    }
-    if (sent > 0) {
-      item.publishedMedia = 'media';
-      item.publishedMediaCount = sent;
-      return { message_id: null };
     }
   }
   item.publishedMedia = 'text';

@@ -56,21 +56,101 @@ test('publisher sends all available media in a Telegram group', async () => {
   }
 });
 
-test('publisher falls back to sequential media when a group is rejected', async () => {
+test('publisher retries a rejected group with all media uploaded together', async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
+  let groupAttempts = 0;
   globalThis.fetch = async (url, options) => {
+    const target = String(url);
+    calls.push({ target, options });
+    if (target.includes('/sendMediaGroup')) {
+      groupAttempts += 1;
+      if (groupAttempts === 1) return { json: async () => ({ ok: false, description: 'group rejected' }) };
+      return { json: async () => ({ ok: true, result: [{ message_id: 1 }, { message_id: 2 }, { message_id: 3 }, { message_id: 4 }] }) };
+    }
+    if (target.startsWith('https://cdn.test/')) {
+      return {
+        ok: true,
+        headers: { get: () => null },
+        arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+      };
+    }
+    throw new Error(`Unexpected fetch: ${target}`);
+  };
+  try {
+    const item = {
+      post: 'Headline',
+      title: 'Original',
+      mediaPolicy: 'auto',
+      media: [
+        { type: 'photo', url: firstImage },
+        { type: 'video', url: 'https://cdn.test/video-1.mp4' },
+        { type: 'video', url: 'https://cdn.test/video-2.mp4' },
+        { type: 'video', url: 'https://cdn.test/video-3.mp4' },
+      ],
+    };
+    const messages = [];
+    await publishItem({ TELEGRAM_BOT_TOKEN: 'test-token' }, async (method, params) => {
+      messages.push({ method, params });
+      return {};
+    }, -1, item, null, false);
+    assert.equal(item.publishedMedia, 'media_group');
+    assert.equal(item.publishedMediaCount, 4);
+    assert.equal(messages.length, 0);
+    const groups = calls.filter((call) => call.target.includes('/sendMediaGroup'));
+    assert.equal(groups.length, 2);
+    const upload = groups[1].options.body;
+    assert.ok(upload instanceof FormData);
+    const media = JSON.parse(upload.get('media'));
+    assert.equal(media.length, 4);
+    assert.deepEqual(media.map((entry) => entry.type), ['photo', 'video', 'video', 'video']);
+    assert.ok(media.every((entry) => entry.media.startsWith('attach://')));
+    assert.equal(media[0].parse_mode, 'HTML');
+    assert.ok(media.slice(1).every((entry) => !entry.caption));
+    assert.ok(!calls.some((call) => call.target.includes('/sendPhoto') || call.target.includes('/sendVideo')));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('publisher sends one text post when all album attempts fail', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
     const target = String(url);
     calls.push(target);
     if (target.includes('/sendMediaGroup')) return { json: async () => ({ ok: false, description: 'group rejected' }) };
-    return { json: async () => ({ ok: true, result: { message_id: 1 } }) };
+    if (target.startsWith('https://cdn.test/')) {
+      return {
+        ok: true,
+        headers: { get: () => null },
+        arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+      };
+    }
+    throw new Error(`Unexpected fetch: ${target}`);
   };
   try {
-    const item = { post: 'Headline', title: 'Original', images: [firstImage, secondImage], mediaPolicy: 'auto' };
-    await publishItem({ TELEGRAM_BOT_TOKEN: 'test-token' }, async () => ({}), -1, item, null, false);
-    assert.equal(item.publishedMedia, 'media');
-    assert.equal(item.publishedMediaCount, 2);
-    assert.equal(calls.filter((target) => target.includes('/sendPhoto')).length, 2);
+    const item = {
+      post: 'Headline',
+      title: 'Original',
+      mediaPolicy: 'auto',
+      media: [
+        { type: 'photo', url: firstImage },
+        { type: 'video', url: 'https://cdn.test/video-1.mp4' },
+        { type: 'video', url: 'https://cdn.test/video-2.mp4' },
+        { type: 'video', url: 'https://cdn.test/video-3.mp4' },
+      ],
+    };
+    const messages = [];
+    await publishItem({ TELEGRAM_BOT_TOKEN: 'test-token' }, async (method, params) => {
+      messages.push({ method, params });
+      return {};
+    }, -1, item, null, false);
+    assert.equal(item.publishedMedia, 'text');
+    assert.equal(item.publishedMediaCount, 0);
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].method, 'sendMessage');
+    assert.ok(!calls.some((target) => target.includes('/sendPhoto') || target.includes('/sendVideo')));
   } finally {
     globalThis.fetch = originalFetch;
   }
